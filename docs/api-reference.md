@@ -47,8 +47,12 @@ spec:
 | `filterChains` | list | — | Map keyed by unique `name`. |
 | `clusters` | list | — | Map keyed by unique `name`. See [Clusters](#clusters). |
 | `listeners` | list | — | **Required**, at least one item. Map keyed by unique `name`. |
-| `admin` | object | — | Admin interface; `address` is **required** when `admin` is set (e.g. `"127.0.0.1:19901"`). |
+| `admin` | object | — | Admin listeners: `address` binds the management API (`/api/*`), `metricsAddress` binds `/healthy`, `/ready` and `/metrics`. At least one is **required** when `admin` is set (CEL). See [Admin and insecure options](#admin-and-insecure-options). |
 | `insecureOptions` | object | — | See [Admin and insecure options](#admin-and-insecure-options). |
+| `runtime.logging` | object | — | Process log destination and buffering: `output` (one of `stdout`, `stderr` — writing to a file is deliberately not supported in containers) and `nonBlocking` (bool; explicit `false` is honored). |
+| `runtime.logOverrides` | list | — | Map keyed by unique `module` (max 64 entries). Per-module log levels on top of the base level (`RUST_LOG`, default `info`); `level` is one of `error`, `warn`, `info`, `debug`, `trace`. |
+| `metrics.filterDuration` | bool | `false` | Enables the `praxis_filter_duration_seconds` per-filter timing summary, labeled by `filter`, `phase` and `stream`. |
+| `telemetry` | object | — | OTLP span export: `serviceName`, `otlpEndpoint`, `samplingRatePpm` (integer parts per million, 0–1000000 inclusive, where 1000000 samples every new root; a sampled inbound parent is always honored). Requires a runtime image built with the `otel` feature. Exporter credentials go through `secretEnv`, never through this spec. |
 
 #### Proxy `metadata.name`
 
@@ -195,11 +199,22 @@ status, logs, or the rendered configuration. See
 
 ### Admin and insecure options
 
-`admin.address` binds the Praxis admin interface. The admin interface
+`admin.address` binds the Praxis management API. The admin interface
 performs **no authentication**, so the controller rejects a non-loopback bind
 unless `insecureOptions.allowPublicAdmin: true` is set (controller
 validation). Loopback means `127.0.0.0/8`, `::1`, and IPv4-mapped loopback
 addresses — the same rule the runtime enforces.
+
+`admin.metricsAddress` binds the health and metrics listener: `/healthy`,
+`/ready` and `/metrics`. It is an independent listener — at least one of the
+two addresses must be set (CEL), either may be configured without the other,
+and setting `metricsAddress` does not expose the management API. It has no
+loopback restriction: bind `0.0.0.0` for pod-network scraping and restrict
+access with network controls. Like the management API, it performs no
+authentication.
+
+The native `admin.readiness` and `admin.verbose` settings are not exposed by
+this API.
 
 `insecureOptions` relaxes safety defaults in the Praxis runtime:
 `allowPrivateEndpoints` (route to RFC 1918 addresses), `allowPrivateUpstreams`
@@ -293,6 +308,12 @@ condition says why it is not converging:
   (`ValidationError`).
 - A non-loopback `admin.address` without `allowPublicAdmin`
   (`ValidationError`).
+- An `admin` address (`address` or `metricsAddress`) whose host is not an IP
+  literal or whose port is outside 1–65535 (`ValidationError`). The runtime
+  parses both addresses as IP-literal socket addresses at config validation,
+  before the `allow_public_admin` check — a hostname never starts, at any
+  setting — and the controller needs the parsed address to reserve the
+  readiness listener's port and declare container ports.
 - A referenced Policy that does not exist (`ConfigRenderError`).
 - An inline filter `config` setting a controller-reserved key
   (`ConfigRenderError`).

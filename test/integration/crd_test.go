@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"fmt"
+	"maps"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -683,5 +685,226 @@ var _ = Describe("Policy CRD", func() {
 		Expect(err).To(HaveOccurred(), "the apiserver should reject both secretRef and configMapRef set")
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(),
 			"expected a schema validation error, got: %v", err)
+	})
+})
+
+// observabilitySpec returns a valid spec with every observability field set
+// to a non-default value, so read-back assertions prove explicit false/zero
+// values persist instead of being pruned or defaulted away.
+func observabilitySpec() praxisv1alpha1.ProxySpec {
+	return praxisv1alpha1.ProxySpec{
+		Image: "example.com/praxis:latest",
+		Listeners: []praxisv1alpha1.Listener{
+			{Name: "http", Port: 8080},
+		},
+		Admin: &praxisv1alpha1.Admin{
+			MetricsAddress: "127.0.0.1:19902",
+		},
+		Runtime: &praxisv1alpha1.ProxyRuntime{
+			Logging: &praxisv1alpha1.RuntimeLogging{
+				Output:      new("stderr"),
+				NonBlocking: new(false),
+			},
+			LogOverrides: []praxisv1alpha1.LogOverride{
+				{Module: "praxis_filter::pipeline", Level: "debug"},
+			},
+		},
+		Metrics: &praxisv1alpha1.ProxyMetrics{
+			FilterDuration: new(false),
+		},
+		Telemetry: &praxisv1alpha1.Telemetry{
+			ServiceName:     "praxis-edge",
+			OTLPEndpoint:    "http://collector.observability:4317",
+			SamplingRatePpm: new(int32(0)),
+		},
+	}
+}
+
+// unstructuredProxySpec builds a raw spec map on the minimal valid base, so
+// rejection cases can carry values the typed client cannot express (like an
+// explicit empty string) and break exactly one constraint each.
+func unstructuredProxySpec(overrides map[string]any) map[string]any {
+	spec := map[string]any{
+		"image": "example.com/praxis:latest",
+		"listeners": []map[string]any{
+			{"name": "http", "port": 8080},
+		},
+	}
+	maps.Copy(spec, overrides)
+	return spec
+}
+
+func newUnstructuredProxy(spec map[string]any) *unstructured.Unstructured {
+	proxy := &unstructured.Unstructured{}
+	proxy.SetGroupVersionKind(praxisv1alpha1.GroupVersion.WithKind("Proxy"))
+	proxy.SetNamespace("default")
+	proxy.SetGenerateName("observability-")
+	proxy.Object["spec"] = spec
+	return proxy
+}
+
+var _ = Describe("Proxy observability fields", func() {
+	It("accepts every observability field and reads explicit false/zero values back", func(ctx context.Context) {
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "observability-full-",
+				Namespace:    "default",
+			},
+			Spec: observabilitySpec(),
+		}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed(),
+			"a Proxy with every observability field set should be admitted")
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+
+		By("admin with only metricsAddress")
+		Expect(got.Spec.Admin).NotTo(BeNil())
+		Expect(got.Spec.Admin.Address).To(Equal(""), "an unset address must stay absent, not render as a key")
+		Expect(got.Spec.Admin.MetricsAddress).To(Equal("127.0.0.1:19902"))
+
+		By("runtime logging and overrides")
+		Expect(got.Spec.Runtime).NotTo(BeNil())
+		Expect(got.Spec.Runtime.Logging).NotTo(BeNil())
+		Expect(*got.Spec.Runtime.Logging.Output).To(Equal("stderr"))
+		Expect(*got.Spec.Runtime.Logging.NonBlocking).To(BeFalse(),
+			"explicit nonBlocking false must persist, not be dropped or defaulted")
+		Expect(got.Spec.Runtime.LogOverrides).To(HaveLen(1))
+		Expect(got.Spec.Runtime.LogOverrides[0].Module).To(Equal("praxis_filter::pipeline"),
+			"module paths contain colons, which the pattern must allow")
+		Expect(got.Spec.Runtime.LogOverrides[0].Level).To(Equal("debug"))
+
+		By("metrics")
+		Expect(got.Spec.Metrics).NotTo(BeNil())
+		Expect(*got.Spec.Metrics.FilterDuration).To(BeFalse(),
+			"explicit filterDuration false must persist, not be dropped or defaulted")
+
+		By("telemetry")
+		Expect(got.Spec.Telemetry).NotTo(BeNil())
+		Expect(got.Spec.Telemetry.ServiceName).To(Equal("praxis-edge"))
+		Expect(got.Spec.Telemetry.OTLPEndpoint).To(Equal("http://collector.observability:4317"))
+		Expect(*got.Spec.Telemetry.SamplingRatePpm).To(Equal(int32(0)),
+			"explicit samplingRatePpm 0 must persist: it is a valid config (new roots unsampled), not an off switch")
+	})
+
+	It("accepts the pre-relaxation admin shape (address only)", func(ctx context.Context) {
+		spec := validProxySpec()
+		spec.Admin = &praxisv1alpha1.Admin{Address: "127.0.0.1:19901"}
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "admin-address-only-", Namespace: "default"},
+			Spec:       spec,
+		}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed(),
+			"the old admin shape must remain valid after the address relaxation")
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+		Expect(got.Spec.Admin.Address).To(Equal("127.0.0.1:19901"))
+		Expect(got.Spec.Admin.MetricsAddress).To(Equal(""))
+	})
+
+	It("rejects an admin block with neither address", func(ctx context.Context) {
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"admin": map[string]any{},
+		})))
+		Expect(err).To(HaveOccurred(), "the at-least-one rule must reject an empty admin block")
+		Expect(err.Error()).To(ContainSubstring("at least one of address or metricsAddress"),
+			"the CEL rule must be the rejection reason, got: %v", err)
+	})
+
+	It("rejects an explicitly empty admin address", func(ctx context.Context) {
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"admin": map[string]any{"address": ""},
+		})))
+		Expect(err).To(HaveOccurred(), "MinLength must reject an explicit empty address")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+	})
+
+	It("rejects a logging output the enum does not allow", func(ctx context.Context) {
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"runtime": map[string]any{
+				"logging": map[string]any{"output": "file"},
+			},
+		})))
+		Expect(err).To(HaveOccurred(),
+			"output: file is deliberately not exposed: it bypasses cluster logging collection in a container")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+	})
+
+	It("rejects an unknown log level", func(ctx context.Context) {
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"runtime": map[string]any{
+				"logOverrides": []map[string]any{{"module": "praxis", "level": "verbose"}},
+			},
+		})))
+		Expect(err).To(HaveOccurred(), "log levels are a closed set")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+	})
+
+	It("rejects a log override module containing whitespace", func(ctx context.Context) {
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"runtime": map[string]any{
+				"logOverrides": []map[string]any{{"module": "has space", "level": "debug"}},
+			},
+		})))
+		Expect(err).To(HaveOccurred(), "whitespace in a module breaks the rendered YAML mapping")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+	})
+
+	It("rejects duplicate log override modules", func(ctx context.Context) {
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"runtime": map[string]any{
+				"logOverrides": []map[string]any{
+					{"module": "praxis", "level": "debug"},
+					{"module": "praxis", "level": "info"},
+				},
+			},
+		})))
+		Expect(err).To(HaveOccurred(), "listType=map must enforce one entry per module")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+	})
+
+	It("rejects more log overrides than the bound allows", func(ctx context.Context) {
+		overrides := make([]map[string]any, 65)
+		for i := range overrides {
+			overrides[i] = map[string]any{"module": fmt.Sprintf("mod%03d", i), "level": "debug"}
+		}
+		err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+			"runtime": map[string]any{"logOverrides": overrides},
+		})))
+		Expect(err).To(HaveOccurred(), "MaxItems bounds rendered config growth")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+	})
+
+	It("rejects a sampling rate outside [0,1000000]", func(ctx context.Context) {
+		for _, rate := range []any{-1, 1000001} {
+			err := k8sClient.Create(ctx, newUnstructuredProxy(unstructuredProxySpec(map[string]any{
+				"telemetry": map[string]any{"samplingRatePpm": rate},
+			})))
+			Expect(err).To(HaveOccurred(), "samplingRatePpm %v is outside [0,1000000]", rate)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a schema validation error, got: %v", err)
+		}
+	})
+
+	It("accepts sampling rates at both bounds", func(ctx context.Context) {
+		for _, rate := range []int32{0, 1000000} {
+			spec := validProxySpec()
+			spec.Telemetry = &praxisv1alpha1.Telemetry{SamplingRatePpm: new(rate)}
+			proxy := &praxisv1alpha1.Proxy{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "sampling-bounds-", Namespace: "default"},
+				Spec:       spec,
+			}
+			Expect(k8sClient.Create(ctx, proxy)).To(Succeed(),
+				"samplingRatePpm %v is a valid config: the bounds are inclusive", rate)
+			DeferCleanup(func(ctx context.Context) error {
+				return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+			})
+		}
 	})
 })

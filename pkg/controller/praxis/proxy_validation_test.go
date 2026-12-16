@@ -424,10 +424,14 @@ func TestValidateProxySpec_AdminBind(t *testing.T) {
 			wantMsg:  "10.0.0.5:19901",
 		},
 		{
-			name:     "hostname admin binds are not loopback",
+			// Hostnames stopped being a loopback question when the parse gate
+			// landed: a non-IP-literal host can never bind, so it is rejected
+			// regardless of the opt-in. Previously the opt-in let it through
+			// and the runtime crash-looped.
+			name:     "hostname admin bind is not an IP literal",
 			spec:     adminSpec(admin("localhost:19901"), nil),
 			wantErrs: 1,
-			wantMsg:  "allowPublicAdmin",
+			wantMsg:  "not a valid bind address",
 		},
 		{name: "public admin bind with the opt-in", spec: adminSpec(admin("0.0.0.0:19901"), optIn(true)), wantErrs: 0},
 		{
@@ -445,6 +449,169 @@ func TestValidateProxySpec_AdminBind(t *testing.T) {
 			wantMsg:  "allowPublicAdmin",
 		},
 		{name: "loopback admin bind with the opt-in stays valid", spec: adminSpec(admin("127.0.0.1:19901"), optIn(true)), wantErrs: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			errs := validateProxySpec(&tt.spec)
+			if len(errs) != tt.wantErrs {
+				t.Fatalf("expected %d errors, got %d: %v", tt.wantErrs, len(errs), errs)
+			}
+			if tt.wantMsg != "" {
+				joined := joinValidationErrors(errs)
+				if !strings.Contains(joined, tt.wantMsg) {
+					t.Errorf("expected error containing %q, got %q", tt.wantMsg, joined)
+				}
+			}
+		})
+	}
+}
+
+// TestParseAdminAddress verifies the single parse site for admin bind
+// addresses. The IP-literal requirement is the actual gate: net.SplitHostPort
+// accepts "https://127.0.0.1:9901" as host "https://127.0.0.1" and port
+// "9901", so a numeric-port suffix alone would let a pasted URL through to a
+// runtime that rejects it at startup.
+func TestParseAdminAddress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		addr     string
+		wantIP   string // empty means an error is expected
+		wantPort int32
+		wantErr  string
+	}{
+		{name: "IPv4 loopback", addr: "127.0.0.1:19901", wantIP: "127.0.0.1", wantPort: 19901},
+		{name: "IPv4 wildcard", addr: "0.0.0.0:9902", wantIP: "0.0.0.0", wantPort: 9902},
+		{name: "IPv6 loopback bracketed", addr: "[::1]:9902", wantIP: "::1", wantPort: 9902},
+		{name: "IPv6 wildcard bracketed", addr: "[::]:9902", wantIP: "::", wantPort: 9902},
+		{name: "IPv4-mapped loopback", addr: "[::ffff:127.0.0.1]:9902", wantIP: "127.0.0.1", wantPort: 9902},
+		{name: "missing port", addr: "127.0.0.1", wantErr: "missing host or port"},
+		{name: "port zero", addr: "127.0.0.1:0", wantErr: "outside 1-65535"},
+		{name: "port above range", addr: "127.0.0.1:70000", wantErr: "outside 1-65535"},
+		{name: "non-numeric port", addr: "127.0.0.1:http", wantErr: "not numeric"},
+		{name: "hostname host", addr: "localhost:9901", wantErr: "not an IP literal"},
+		{name: "scheme-ful paste", addr: "https://127.0.0.1:9901", wantErr: "missing host or port"},
+		{name: "empty host", addr: ":9901", wantErr: "not an IP literal"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := parseAdminAddress(tt.addr)
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got %+v", tt.wantErr, parsed)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("expected error containing %q, got %q", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := parsed.IP.String(); got != tt.wantIP {
+				t.Errorf("expected ip %q, got %q", tt.wantIP, got)
+			}
+			if parsed.Port != tt.wantPort {
+				t.Errorf("expected port %d, got %d", tt.wantPort, parsed.Port)
+			}
+		})
+	}
+}
+
+// TestValidateProxySpec_AdminAddressParsing verifies the parse gate for both
+// admin listeners: an address the controller cannot turn into an IP literal
+// and port would publish a pod the runtime refuses to start (both listeners
+// bind at startup), and the controller's own consumers — the readiness
+// listener's port reservation and the container-port declaration — need a
+// parsed address to reason about. Port overlaps are deliberately NOT
+// validated: the runtime rejects them at startup, and the failure is
+// demonstrated rather than pre-empted.
+func TestValidateProxySpec_AdminAddressParsing(t *testing.T) {
+	t.Parallel()
+
+	baseSpec := func(admin *praxisv1alpha1.Admin, options *praxisv1alpha1.InsecureOptions) praxisv1alpha1.ProxySpec {
+		return praxisv1alpha1.ProxySpec{
+			Image:           "ghcr.io/praxis-proxy/praxis:latest",
+			Admin:           admin,
+			InsecureOptions: options,
+			FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+				Name: "main",
+				Filters: []praxisv1alpha1.FilterEntry{{
+					Name:         "sr",
+					InlineFilter: &praxisv1alpha1.InlineFilter{Type: "static_response"},
+				}},
+			}},
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080, FilterChains: []string{"main"}}},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		spec     praxisv1alpha1.ProxySpec
+		wantErrs int
+		wantMsg  string
+	}{
+		{
+			name: "scheme-ful address is rejected even with the opt-in",
+			spec: baseSpec(
+				&praxisv1alpha1.Admin{Address: "https://127.0.0.1:19901"},
+				&praxisv1alpha1.InsecureOptions{AllowPublicAdmin: new(true)},
+			),
+			wantErrs: 1,
+			wantMsg:  "not a valid bind address",
+		},
+		{
+			name: "hostname address is rejected even with the opt-in",
+			spec: baseSpec(
+				&praxisv1alpha1.Admin{Address: "localhost:19901"},
+				&praxisv1alpha1.InsecureOptions{AllowPublicAdmin: new(true)},
+			),
+			wantErrs: 1,
+			wantMsg:  "not a valid bind address",
+		},
+		{
+			name:     "port zero address",
+			spec:     baseSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:0"}, nil),
+			wantErrs: 1,
+			wantMsg:  "outside 1-65535",
+		},
+		{
+			name:     "out-of-range port address",
+			spec:     baseSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:70000"}, nil),
+			wantErrs: 1,
+			wantMsg:  "outside 1-65535",
+		},
+		{
+			name:     "unparseable metrics address",
+			spec:     baseSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "localhost:19902"}, nil),
+			wantErrs: 1,
+			wantMsg:  "spec.admin.metricsAddress",
+		},
+		{
+			name:     "metrics-only non-loopback without the opt-in passes: the metrics listener has no loopback rule",
+			spec:     baseSpec(&praxisv1alpha1.Admin{MetricsAddress: "0.0.0.0:19902"}, nil),
+			wantErrs: 0,
+		},
+		{
+			name:     "both listeners on the same port pass: overlaps are demonstrated, not pre-validated",
+			spec:     baseSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:8080", MetricsAddress: "127.0.0.1:8080"}, nil),
+			wantErrs: 0,
+		},
+		{
+			name:     "metrics on a listener port passes",
+			spec:     baseSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "0.0.0.0:8080"}, nil),
+			wantErrs: 0,
+		},
+		{
+			name:     "valid addresses pass",
+			spec:     baseSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "0.0.0.0:19902"}, nil),
+			wantErrs: 0,
+		},
 	}
 
 	for _, tt := range tests {
