@@ -85,6 +85,7 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 
 	tests := []struct {
 		name          string
+		setup         func(*praxisv1alpha1.Proxy) // applied before the first reconcile
 		change        func(*praxisv1alpha1.Proxy)
 		wantRollout   bool
 		wantNewConfig bool
@@ -132,6 +133,110 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 			wantRollout:   true,
 			wantNewConfig: true,
 		},
+		{
+			name: "adding the admin block rolls pods",
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Admin = &praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "127.0.0.1:19902"}
+			},
+			wantRollout:   true,
+			wantNewConfig: true,
+		},
+		{
+			name: "management address change rolls pods",
+			setup: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Admin = &praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "127.0.0.1:19902"}
+			},
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Admin.Address = "127.0.0.1:19903"
+			},
+			wantRollout:   true,
+			wantNewConfig: true,
+		},
+		{
+			name: "metrics address change rolls pods",
+			setup: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Admin = &praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "127.0.0.1:19902"}
+			},
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Admin.MetricsAddress = "127.0.0.1:19903"
+			},
+			wantRollout:   true,
+			wantNewConfig: true,
+		},
+		{
+			name: "runtime logging change rolls pods",
+			setup: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Runtime = &praxisv1alpha1.ProxyRuntime{
+					Logging: &praxisv1alpha1.RuntimeLogging{Output: new("stdout")},
+				}
+			},
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Runtime.Logging.NonBlocking = new(false)
+			},
+			wantRollout:   true,
+			wantNewConfig: true,
+		},
+		{
+			// The D3 guard: logOverrides hot-reload, so they must never
+			// reach the startup revision — hashing the whole ProxyRuntime
+			// would roll pods on every level edit and fail here.
+			name: "log override change reloads without a rollout",
+			setup: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Runtime = &praxisv1alpha1.ProxyRuntime{
+					LogOverrides: []praxisv1alpha1.LogOverride{
+						{Module: "praxis", Level: "info"},
+					},
+				}
+			},
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Runtime.LogOverrides[0].Level = "debug"
+			},
+			wantNewConfig: true,
+		},
+		{
+			// filter_duration hot-reloads: the runtime re-applies metric
+			// collection settings on config reload, so the toggle must
+			// never reach the startup revision.
+			name: "filter duration change reloads without a rollout",
+			setup: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Metrics = &praxisv1alpha1.ProxyMetrics{FilterDuration: new(false)}
+			},
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Metrics.FilterDuration = new(true)
+			},
+			wantNewConfig: true,
+		},
+		{
+			name: "adding the telemetry block rolls pods",
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Telemetry = &praxisv1alpha1.Telemetry{
+					ServiceName:     "praxis-edge",
+					OTLPEndpoint:    "http://collector.observability:4317",
+					SamplingRatePpm: new(int32(100000)),
+				}
+			},
+			wantRollout:   true,
+			wantNewConfig: true,
+		},
+		{
+			// The runtime holds its tracing provider for the process
+			// lifetime and silently ignores telemetry changes on reload,
+			// so every telemetry edit must roll pods: the rollout is the
+			// only signal the change took effect.
+			name: "telemetry sampling rate change rolls pods",
+			setup: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Telemetry = &praxisv1alpha1.Telemetry{
+					ServiceName:     "praxis-edge",
+					OTLPEndpoint:    "http://collector.observability:4317",
+					SamplingRatePpm: new(int32(100000)),
+				}
+			},
+			change: func(proxy *praxisv1alpha1.Proxy) {
+				proxy.Spec.Telemetry.SamplingRatePpm = new(int32(1000000))
+			},
+			wantRollout:   true,
+			wantNewConfig: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -139,6 +244,9 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 			ctx := context.Background()
 			scheme := proxyTestScheme(t)
 			proxy := guardTestProxy()
+			if tt.setup != nil {
+				tt.setup(proxy)
+			}
 			cl := proxyTestClientBuilder(scheme).
 				WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 				WithObjects(proxy).Build()
@@ -676,5 +784,133 @@ func TestReconcileProxy_TokenChangesPreserveRollingStrategy(t *testing.T) {
 	}
 	if !reflect.DeepEqual(deploy.Spec.Strategy, strategy) {
 		t.Errorf("rollout strategy changed: %+v", deploy.Spec.Strategy)
+	}
+}
+
+// TestStartupRevisionIncludesAdmin pins the metrics listener into the
+// startup revision: both admin listeners bind at startup in the runtime, so
+// a metricsAddress edit must roll replacement pods rather than hot-reload.
+// The whole spec.Admin is hashed, so the test guards the wiring by hashing
+// the same spec with and without the metrics address.
+func TestStartupRevisionIncludesAdmin(t *testing.T) {
+	t.Parallel()
+
+	base := &praxisv1alpha1.ProxySpec{
+		Image:     "ghcr.io/praxis-proxy/praxis:latest",
+		Admin:     &praxisv1alpha1.Admin{Address: "127.0.0.1:19901"},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+	withMetrics := base.DeepCopy()
+	withMetrics.Admin.MetricsAddress = "127.0.0.1:19902"
+
+	before, err := startupRevisionWithTokens(base, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	after, err := startupRevisionWithTokens(withMetrics, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	if before == after {
+		t.Error("a metricsAddress change must change the startup revision: the metrics listener binds at startup")
+	}
+}
+
+// TestStartupRevisionLogOverrides pins the reload-semantics boundary inside
+// the startup revision: the logging block participates (the subscriber is
+// initialized once per process), while logOverrides must not (they
+// hot-reload). A future change that hashes the whole ProxyRuntime fails
+// here before it rolls pods on every level edit.
+func TestStartupRevisionLogOverrides(t *testing.T) {
+	t.Parallel()
+
+	base := &praxisv1alpha1.ProxySpec{
+		Image:     "ghcr.io/praxis-proxy/praxis:latest",
+		Runtime:   &praxisv1alpha1.ProxyRuntime{},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+	withOverrides := base.DeepCopy()
+	withOverrides.Runtime.LogOverrides = []praxisv1alpha1.LogOverride{
+		{Module: "praxis", Level: "debug"},
+	}
+	withLogging := base.DeepCopy()
+	withLogging.Runtime.Logging = &praxisv1alpha1.RuntimeLogging{Output: new("stderr")}
+
+	without, err := startupRevisionWithTokens(base, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	afterOverrides, err := startupRevisionWithTokens(withOverrides, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	if without != afterOverrides {
+		t.Error("logOverrides hot-reload; they must not change the startup revision")
+	}
+	afterLogging, err := startupRevisionWithTokens(withLogging, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	if without == afterLogging {
+		t.Error("a runtime.logging change must change the startup revision: the subscriber initializes once per process")
+	}
+}
+
+// TestStartupRevisionIncludesTelemetry pins telemetry into the startup
+// revision: the runtime initializes its tracing provider from the loaded
+// config and holds it for the process lifetime — a reload silently ignores
+// telemetry changes, so the rollout this hash triggers is the only signal an
+// edit took effect.
+func TestStartupRevisionIncludesTelemetry(t *testing.T) {
+	t.Parallel()
+
+	base := &praxisv1alpha1.ProxySpec{
+		Image:     "ghcr.io/praxis-proxy/praxis:latest",
+		Telemetry: &praxisv1alpha1.Telemetry{ServiceName: "praxis-edge"},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+	withEndpoint := base.DeepCopy()
+	withEndpoint.Telemetry.OTLPEndpoint = "http://collector.observability:4317"
+
+	before, err := startupRevisionWithTokens(base, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	after, err := startupRevisionWithTokens(withEndpoint, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	if before == after {
+		t.Error("a telemetry change must change the startup revision: the runtime ignores telemetry changes on reload")
+	}
+}
+
+// TestStartupRevisionUpgradeTransparent pins the upgrade transparency the
+// conditional inputs give the startup revision: a spec that sets no runtime
+// logging and no telemetry hashes over exactly the inputs a controller
+// without those fields used, so upgrading does not roll its pods. This test
+// intentionally hardcodes the pre-observability input list — a future
+// restart-required input added to startupRevisionWithTokens breaks it and
+// forces a conscious choice between extending this list (rolling every
+// proxy once on upgrade) and participating conditionally.
+func TestStartupRevisionUpgradeTransparent(t *testing.T) {
+	t.Parallel()
+
+	spec := &praxisv1alpha1.ProxySpec{
+		Image:     "ghcr.io/praxis-proxy/praxis:latest",
+		Admin:     &praxisv1alpha1.Admin{Address: "127.0.0.1:19901"},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+	got, err := startupRevisionWithTokens(spec, nil)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	want, err := computeRevision(spec.Listeners, spec.Admin, spec.InsecureOptions, spec.Image, spec.SecretEnv,
+		spec.ServiceAccountName, nil)
+	if err != nil {
+		t.Fatalf("reference revision: %v", err)
+	}
+	if got != want {
+		t.Errorf("a spec without runtime logging or telemetry must hash identically to the pre-observability input list: got %s, want %s", got, want)
 	}
 }

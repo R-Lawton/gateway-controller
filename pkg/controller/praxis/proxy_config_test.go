@@ -111,6 +111,380 @@ func TestRenderProxyConfig_AdminAndInsecure(t *testing.T) {
 	}
 }
 
+// TestRenderProxyConfig_AdminMetricsAddress verifies the metrics listener
+// rendering: a metrics-only admin must not emit an address key (the runtime
+// rejects address: "" at startup), and each set field renders its native key.
+func TestRenderProxyConfig_AdminMetricsAddress(t *testing.T) {
+	t.Parallel()
+
+	renderAdmin := func(t *testing.T, admin *praxisv1alpha1.Admin) map[string]any {
+		t.Helper()
+		spec := &praxisv1alpha1.ProxySpec{
+			Image:     "ghcr.io/praxis-proxy/praxis:latest",
+			Admin:     admin,
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var raw map[string]any
+		if err := yaml.Unmarshal([]byte(got.Config), &raw); err != nil {
+			t.Fatalf("invalid YAML: %v", err)
+		}
+		adminMap, ok := raw["admin"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected an admin section, got %v", raw["admin"])
+		}
+		return adminMap
+	}
+
+	t.Run("metrics-only admin renders no address key", func(t *testing.T) {
+		t.Parallel()
+		admin := renderAdmin(t, &praxisv1alpha1.Admin{MetricsAddress: "127.0.0.1:19902"})
+		if _, ok := admin["address"]; ok {
+			t.Error("an unset address must not render an address key; the runtime rejects address: \"\"")
+		}
+		if got := admin["metrics_address"]; got != "127.0.0.1:19902" {
+			t.Errorf("expected metrics_address 127.0.0.1:19902, got %v", got)
+		}
+	})
+
+	t.Run("both addresses render their native keys", func(t *testing.T) {
+		t.Parallel()
+		admin := renderAdmin(t, &praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "0.0.0.0:19902"})
+		if got := admin["address"]; got != "127.0.0.1:19901" {
+			t.Errorf("expected address 127.0.0.1:19901, got %v", got)
+		}
+		if got := admin["metrics_address"]; got != "0.0.0.0:19902" {
+			t.Errorf("expected metrics_address 0.0.0.0:19902, got %v", got)
+		}
+	})
+
+	t.Run("address-only admin renders no metrics_address key", func(t *testing.T) {
+		t.Parallel()
+		admin := renderAdmin(t, &praxisv1alpha1.Admin{Address: "127.0.0.1:19901"})
+		if _, ok := admin["metrics_address"]; ok {
+			t.Error("an unset metricsAddress must not render a metrics_address key")
+		}
+		if got := admin["address"]; got != "127.0.0.1:19901" {
+			t.Errorf("expected address 127.0.0.1:19901, got %v", got)
+		}
+	})
+}
+
+// TestRenderProxyConfig_RuntimeLogging verifies the runtime logging and
+// log-override rendering: explicit false renders, omitted fields render
+// nothing (native defaults), overrides render as the native map, and a pure
+// reorder of the spec list renders identical YAML so the revision stays
+// stable.
+func TestRenderProxyConfig_RuntimeLogging(t *testing.T) {
+	t.Parallel()
+
+	renderRaw := func(t *testing.T, proxyRuntime *praxisv1alpha1.ProxyRuntime) (map[string]any, string) {
+		t.Helper()
+		spec := &praxisv1alpha1.ProxySpec{
+			Image:     "ghcr.io/praxis-proxy/praxis:latest",
+			Runtime:   proxyRuntime,
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var raw map[string]any
+		if err := yaml.Unmarshal([]byte(got.Config), &raw); err != nil {
+			t.Fatalf("invalid YAML: %v", err)
+		}
+		return raw, got.Config
+	}
+
+	t.Run("explicit false non_blocking renders", func(t *testing.T) {
+		t.Parallel()
+		raw, _ := renderRaw(t, &praxisv1alpha1.ProxyRuntime{
+			Logging: &praxisv1alpha1.RuntimeLogging{Output: new("stderr"), NonBlocking: new(false)},
+		})
+		logging := raw["runtime"].(map[string]any)["logging"].(map[string]any)
+		if got := logging["output"]; got != "stderr" {
+			t.Errorf("expected output stderr, got %v", got)
+		}
+		if got := logging["non_blocking"]; got != false {
+			t.Errorf("explicit non_blocking false must render false, got %v", got)
+		}
+	})
+
+	t.Run("omitted non_blocking renders no key", func(t *testing.T) {
+		t.Parallel()
+		raw, _ := renderRaw(t, &praxisv1alpha1.ProxyRuntime{
+			Logging: &praxisv1alpha1.RuntimeLogging{Output: new("stdout")},
+		})
+		logging := raw["runtime"].(map[string]any)["logging"].(map[string]any)
+		if _, ok := logging["non_blocking"]; ok {
+			t.Error("an omitted non_blocking must not render a key: the native default applies")
+		}
+	})
+
+	t.Run("overrides render as the native map", func(t *testing.T) {
+		t.Parallel()
+		raw, _ := renderRaw(t, &praxisv1alpha1.ProxyRuntime{
+			LogOverrides: []praxisv1alpha1.LogOverride{
+				{Module: "praxis_filter::pipeline", Level: "debug"},
+				{Module: "praxis", Level: "info"},
+			},
+		})
+		runtime := raw["runtime"].(map[string]any)
+		if _, ok := runtime["logging"]; ok {
+			t.Error("no logging block in the spec means no logging key in the render")
+		}
+		overrides := runtime["log_overrides"].(map[string]any)
+		if got := overrides["praxis"]; got != "info" {
+			t.Errorf("expected praxis: info, got %v", got)
+		}
+		if got := overrides["praxis_filter::pipeline"]; got != "debug" {
+			t.Errorf("expected praxis_filter::pipeline: debug, got %v", got)
+		}
+	})
+
+	t.Run("reordered overrides render identical YAML", func(t *testing.T) {
+		t.Parallel()
+		first := &praxisv1alpha1.ProxyRuntime{
+			LogOverrides: []praxisv1alpha1.LogOverride{
+				{Module: "praxis", Level: "info"},
+				{Module: "praxis_filter::pipeline", Level: "debug"},
+				{Module: "praxis_protocol", Level: "trace"},
+			},
+		}
+		second := &praxisv1alpha1.ProxyRuntime{
+			LogOverrides: []praxisv1alpha1.LogOverride{
+				{Module: "praxis_protocol", Level: "trace"},
+				{Module: "praxis_filter::pipeline", Level: "debug"},
+				{Module: "praxis", Level: "info"},
+			},
+		}
+		_, configA := renderRaw(t, first)
+		_, configB := renderRaw(t, second)
+		if configA != configB {
+			t.Errorf("a pure reorder must render identical YAML:\nfirst:\n%s\nsecond:\n%s", configA, configB)
+		}
+	})
+
+	t.Run("empty runtime renders no section", func(t *testing.T) {
+		t.Parallel()
+		raw, _ := renderRaw(t, &praxisv1alpha1.ProxyRuntime{})
+		if _, ok := raw["runtime"]; ok {
+			t.Error("an empty runtime block must not render a runtime section")
+		}
+	})
+
+	t.Run("logging without overrides renders no log_overrides key", func(t *testing.T) {
+		t.Parallel()
+		raw, _ := renderRaw(t, &praxisv1alpha1.ProxyRuntime{
+			Logging: &praxisv1alpha1.RuntimeLogging{Output: new("stderr")},
+		})
+		runtime := raw["runtime"].(map[string]any)
+		if _, ok := runtime["log_overrides"]; ok {
+			t.Error("no overrides in the spec means no log_overrides key in the render")
+		}
+	})
+}
+
+// TestRenderProxyConfig_FilterDuration verifies the per-filter timing toggle
+// rendering: explicit false renders (the issue requires explicit false and
+// zero values to be honored), an omitted field renders no metrics section,
+// and the setting hot-reloads so it never reaches the startup revision.
+func TestRenderProxyConfig_FilterDuration(t *testing.T) {
+	t.Parallel()
+
+	renderRaw := func(t *testing.T, metrics *praxisv1alpha1.ProxyMetrics) map[string]any {
+		t.Helper()
+		spec := &praxisv1alpha1.ProxySpec{
+			Image:     "ghcr.io/praxis-proxy/praxis:latest",
+			Metrics:   metrics,
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var raw map[string]any
+		if err := yaml.Unmarshal([]byte(got.Config), &raw); err != nil {
+			t.Fatalf("invalid YAML: %v", err)
+		}
+		return raw
+	}
+
+	t.Run("explicit false renders", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.ProxyMetrics{FilterDuration: new(false)})
+		metrics := raw["metrics"].(map[string]any)
+		if got := metrics["filter_duration"]; got != false {
+			t.Errorf("explicit filter_duration false must render false, got %v", got)
+		}
+	})
+
+	t.Run("true renders", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.ProxyMetrics{FilterDuration: new(true)})
+		metrics := raw["metrics"].(map[string]any)
+		if got := metrics["filter_duration"]; got != true {
+			t.Errorf("expected filter_duration true, got %v", got)
+		}
+	})
+
+	t.Run("empty metrics block renders no section", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.ProxyMetrics{})
+		if _, ok := raw["metrics"]; ok {
+			t.Error("an empty metrics block must not render a metrics section")
+		}
+	})
+
+	t.Run("omitted field renders no section", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, nil)
+		if _, ok := raw["metrics"]; ok {
+			t.Error("no metrics block in the spec means no metrics section in the render")
+		}
+	})
+}
+
+// TestRenderProxyConfig_Telemetry verifies the OTLP export rendering: every
+// set field renders its native key, an explicit sampling rate of 0 renders
+// (it is a valid config — new roots unsampled, sampled parents still
+// honored), and an empty telemetry block renders nothing.
+func TestRenderProxyConfig_Telemetry(t *testing.T) {
+	t.Parallel()
+
+	renderRaw := func(t *testing.T, telemetry *praxisv1alpha1.Telemetry) map[string]any {
+		t.Helper()
+		spec := &praxisv1alpha1.ProxySpec{
+			Image:     "ghcr.io/praxis-proxy/praxis:latest",
+			Telemetry: telemetry,
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var raw map[string]any
+		if err := yaml.Unmarshal([]byte(got.Config), &raw); err != nil {
+			t.Fatalf("invalid YAML: %v", err)
+		}
+		return raw
+	}
+
+	t.Run("all fields render their native keys", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.Telemetry{
+			ServiceName:     "praxis-edge",
+			OTLPEndpoint:    "http://collector.observability:4317",
+			SamplingRatePpm: new(int32(500000)),
+		})
+		telemetry := raw["telemetry"].(map[string]any)
+		if got := telemetry["service_name"]; got != "praxis-edge" {
+			t.Errorf("expected service_name praxis-edge, got %v", got)
+		}
+		if got := telemetry["otlp_endpoint"]; got != "http://collector.observability:4317" {
+			t.Errorf("expected otlp_endpoint collector destination, got %v", got)
+		}
+		if got := telemetry["sampling_rate"]; got != 0.5 {
+			t.Errorf("expected sampling_rate 0.5 (500000 ppm), got %v", got)
+		}
+	})
+
+	t.Run("explicit sampling rate zero renders", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.Telemetry{SamplingRatePpm: new(int32(0))})
+		telemetry := raw["telemetry"].(map[string]any)
+		if got, ok := telemetry["sampling_rate"]; !ok {
+			t.Error("an explicit sampling rate of 0 must render; it is a valid config, not an off switch")
+		} else if got != 0.0 {
+			t.Errorf("expected sampling_rate 0, got %v", got)
+		}
+	})
+
+	t.Run("partial telemetry renders only the set keys", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.Telemetry{OTLPEndpoint: "http://collector:4317"})
+		telemetry := raw["telemetry"].(map[string]any)
+		if got := telemetry["otlp_endpoint"]; got != "http://collector:4317" {
+			t.Errorf("expected the rendered endpoint, got %v", got)
+		}
+		if _, ok := telemetry["service_name"]; ok {
+			t.Error("an unset service name must not render a key")
+		}
+		if _, ok := telemetry["sampling_rate"]; ok {
+			t.Error("an unset sampling rate must not render a key")
+		}
+	})
+
+	t.Run("empty telemetry renders no section", func(t *testing.T) {
+		t.Parallel()
+		raw := renderRaw(t, &praxisv1alpha1.Telemetry{})
+		if _, ok := raw["telemetry"]; ok {
+			t.Error("an empty telemetry block must not render a telemetry section")
+		}
+	})
+}
+
+// TestReadinessPortReservesBothAdminAddresses verifies the readiness
+// listener's port reservation: the metrics listener binds at startup like
+// the management API, so an unreserved collision would render two listeners
+// onto one port and crash-loop the pod.
+func TestReadinessPortReservesBothAdminAddresses(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		listeners []praxisv1alpha1.Listener
+		admin     *praxisv1alpha1.Admin
+		want      int32
+	}{
+		{
+			name:      "no admin keeps the default readiness port",
+			listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+			want:      defaultReadinessPort,
+		},
+		{
+			name:      "management address on the default shifts it",
+			listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+			admin:     &praxisv1alpha1.Admin{Address: "127.0.0.1:19902"},
+			want:      defaultReadinessPort + 1,
+		},
+		{
+			name:      "metrics address on the default shifts it",
+			listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+			admin:     &praxisv1alpha1.Admin{MetricsAddress: "127.0.0.1:19902"},
+			want:      defaultReadinessPort + 1,
+		},
+		{
+			name:      "both admin addresses elsewhere leave the default",
+			listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+			admin:     &praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "0.0.0.0:19903"},
+			want:      defaultReadinessPort,
+		},
+		{
+			name: "metrics address colliding with a listener still shifts the default",
+			listeners: []praxisv1alpha1.Listener{
+				{Name: "http", Port: 8080},
+				{Name: "https", Port: 19902},
+			},
+			admin: &praxisv1alpha1.Admin{MetricsAddress: "127.0.0.1:19902"},
+			want:  defaultReadinessPort + 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			spec := &praxisv1alpha1.ProxySpec{Listeners: tt.listeners, Admin: tt.admin}
+			if got := readinessPort(spec); got != tt.want {
+				t.Errorf("expected readiness port %d, got %d", tt.want, got)
+			}
+		})
+	}
+}
+
 func TestRenderProxyConfig_IPv6BindAddress(t *testing.T) {
 	t.Parallel()
 	bindAddr := "::1"

@@ -630,6 +630,231 @@ var _ = Describe("Proxy Controller", func() {
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
 
+	It("renders the metrics listener and rolls pods when its address changes", func(ctx context.Context) {
+		proxy := validProxy("admin-metrics")
+		proxy.Spec.Admin = &praxisv1alpha1.Admin{MetricsAddress: "0.0.0.0:19902"}
+		createProxy(ctx, proxy)
+
+		var revisionBefore string
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got := &praxisv1alpha1.Proxy{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("metrics_address:"))
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("0.0.0.0:19902"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			gom.Expect(deploy.Spec.Template.Spec.Containers[0].Ports).To(ContainElement(
+				corev1.ContainerPort{Name: "metrics", ContainerPort: 19902, Protocol: corev1.ProtocolTCP}))
+			revisionBefore = deploy.Spec.Template.Annotations["praxis.io/startup-revision"]
+			gom.Expect(revisionBefore).NotTo(BeEmpty())
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		Eventually(func(ctx context.Context) error {
+			got := &praxisv1alpha1.Proxy{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got); err != nil {
+				return err
+			}
+			got.Spec.Admin.MetricsAddress = "0.0.0.0:19903"
+			return k8sClient.Update(ctx, got)
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			// The metrics listener binds at startup: the edit must roll
+			// replacement pods, not hot-reload.
+			gom.Expect(deploy.Spec.Template.Annotations["praxis.io/startup-revision"]).
+				NotTo(Equal(revisionBefore))
+			gom.Expect(deploy.Spec.Template.Spec.Containers[0].Ports).To(ContainElement(
+				corev1.ContainerPort{Name: "metrics", ContainerPort: 19903, Protocol: corev1.ProtocolTCP}))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
+	It("renders runtime logging and hot-reloads log overrides", func(ctx context.Context) {
+		proxy := validProxy("runtime-logging")
+		proxy.Spec.Runtime = &praxisv1alpha1.ProxyRuntime{
+			Logging:      &praxisv1alpha1.RuntimeLogging{Output: new("stderr"), NonBlocking: new(false)},
+			LogOverrides: []praxisv1alpha1.LogOverride{{Module: "praxis", Level: "info"}},
+		}
+		createProxy(ctx, proxy)
+
+		var revisionBefore string
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got := &praxisv1alpha1.Proxy{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("output: stderr"))
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("non_blocking: false"))
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("log_overrides:"))
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("praxis: info"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			revisionBefore = deploy.Spec.Template.Annotations["praxis.io/startup-revision"]
+			gom.Expect(revisionBefore).NotTo(BeEmpty())
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// A log override edit hot-reloads: the config moves, the startup
+		// revision does not, so no pod rolls.
+		Eventually(func(ctx context.Context) error {
+			got := &praxisv1alpha1.Proxy{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got); err != nil {
+				return err
+			}
+			got.Spec.Runtime.LogOverrides[0].Level = "debug"
+			return k8sClient.Update(ctx, got)
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("praxis: debug"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			gom.Expect(deploy.Spec.Template.Annotations["praxis.io/startup-revision"]).
+				To(Equal(revisionBefore))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// A logging edit changes the startup revision and rolls
+		// replacement pods: the subscriber initializes once per process.
+		Eventually(func(ctx context.Context) error {
+			got := &praxisv1alpha1.Proxy{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got); err != nil {
+				return err
+			}
+			got.Spec.Runtime.Logging.NonBlocking = new(true)
+			return k8sClient.Update(ctx, got)
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("non_blocking: true"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			gom.Expect(deploy.Spec.Template.Annotations["praxis.io/startup-revision"]).
+				NotTo(Equal(revisionBefore))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
+	It("renders filter duration and hot-reloads the toggle", func(ctx context.Context) {
+		proxy := validProxy("filter-duration")
+		proxy.Spec.Metrics = &praxisv1alpha1.ProxyMetrics{FilterDuration: new(true)}
+		createProxy(ctx, proxy)
+
+		var revisionBefore string
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got := &praxisv1alpha1.Proxy{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("filter_duration: true"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			revisionBefore = deploy.Spec.Template.Annotations["praxis.io/startup-revision"]
+			gom.Expect(revisionBefore).NotTo(BeEmpty())
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// The toggle hot-reloads: the config moves, the startup revision
+		// does not, so no pod rolls.
+		Eventually(func(ctx context.Context) error {
+			got := &praxisv1alpha1.Proxy{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got); err != nil {
+				return err
+			}
+			got.Spec.Metrics.FilterDuration = new(false)
+			return k8sClient.Update(ctx, got)
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("filter_duration: false"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			gom.Expect(deploy.Spec.Template.Annotations["praxis.io/startup-revision"]).
+				To(Equal(revisionBefore))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
+	It("renders telemetry settings and rolls pods when they change", func(ctx context.Context) {
+		proxy := validProxy("telemetry")
+		proxy.Spec.Telemetry = &praxisv1alpha1.Telemetry{
+			ServiceName:     "praxis-edge",
+			OTLPEndpoint:    "http://collector.observability:4317",
+			SamplingRatePpm: new(int32(100000)),
+		}
+		createProxy(ctx, proxy)
+
+		var revisionBefore string
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got := &praxisv1alpha1.Proxy{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("service_name: praxis-edge"))
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("otlp_endpoint: http://collector.observability:4317"))
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("sampling_rate: 0.1"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			revisionBefore = deploy.Spec.Template.Annotations["praxis.io/startup-revision"]
+			gom.Expect(revisionBefore).NotTo(BeEmpty())
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// A telemetry edit rolls replacement pods: the runtime holds its
+		// tracing provider for the process lifetime and silently ignores
+		// telemetry changes on reload, so the rollout is the only signal
+		// the change took effect.
+		Eventually(func(ctx context.Context) error {
+			got := &praxisv1alpha1.Proxy{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got); err != nil {
+				return err
+			}
+			got.Spec.Telemetry.SamplingRatePpm = new(int32(1000000))
+			return k8sClient.Update(ctx, got)
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			cm := &corev1.ConfigMap{}
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
+			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("sampling_rate: 1"))
+			deploy := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			gom.Expect(deploy.Spec.Template.Annotations["praxis.io/startup-revision"]).
+				NotTo(Equal(revisionBefore))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
 	It("should not adopt a pre-existing ConfigMap it does not control", func(ctx context.Context) {
 		const proxyName = "adopt-guard"
 		foreignName := emptyLayoutConfigName(ctx, proxyName)

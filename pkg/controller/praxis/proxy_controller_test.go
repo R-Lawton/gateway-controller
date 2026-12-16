@@ -1240,6 +1240,69 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 // on a :: bind, which an IPv6-less or IPv6-only pod network cannot
 // serve: on IPv4-primary clusters the default bind is probed directly
 // and the dedicated readiness listener binds the IPv4 wildcard.
+// TestBuildPodTemplate_MetricsPort verifies the named metrics container
+// port: declared only when the metrics bind is reachable through the pod IP
+// (a loopback bind answers nothing there), carrying the parsed port, and
+// never colliding with a listener's port name.
+func TestBuildPodTemplate_MetricsPort(t *testing.T) {
+	t.Parallel()
+
+	proxyWith := func(admin *praxisv1alpha1.Admin) *praxisv1alpha1.Proxy {
+		proxy := guardTestProxy()
+		proxy.Spec.Admin = admin
+		return proxy
+	}
+	portsByName := func(t *testing.T, proxy *praxisv1alpha1.Proxy) map[string]int32 {
+		t.Helper()
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, "test"), nil, "", "", nil)
+		ports := template.Spec.Containers[0].Ports
+		byName := make(map[string]int32, len(ports))
+		for _, port := range ports {
+			byName[port.Name] = port.ContainerPort
+		}
+		return byName
+	}
+
+	t.Run("loopback metrics bind declares no port", func(t *testing.T) {
+		t.Parallel()
+		byName := portsByName(t, proxyWith(&praxisv1alpha1.Admin{MetricsAddress: "127.0.0.1:19902"}))
+		if _, ok := byName["metrics"]; ok {
+			t.Error("a loopback metrics bind is unreachable through the pod IP; no port should be declared")
+		}
+	})
+
+	t.Run("pod-reachable metrics bind declares the named port", func(t *testing.T) {
+		t.Parallel()
+		byName := portsByName(t, proxyWith(&praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "0.0.0.0:19902"}))
+		if got := byName["metrics"]; got != 19902 {
+			t.Errorf("expected metrics port 19902, got %d", got)
+		}
+	})
+
+	t.Run("listener named metrics forces a suffixed port name", func(t *testing.T) {
+		t.Parallel()
+		proxy := proxyWith(&praxisv1alpha1.Admin{MetricsAddress: "0.0.0.0:19902"})
+		proxy.Spec.Listeners = append(proxy.Spec.Listeners, praxisv1alpha1.Listener{
+			Name: "metrics", Port: 9090, FilterChains: []string{"main"},
+		})
+		byName := portsByName(t, proxy)
+		if got := byName["metrics-0"]; got != 19902 {
+			t.Errorf("expected the metrics listener on name metrics-0 port 19902, got %v", byName)
+		}
+		if got := byName["metrics"]; got != 9090 {
+			t.Errorf("the listener named metrics must keep its own port: got metrics=%d, want 9090", got)
+		}
+	})
+
+	t.Run("no admin declares no metrics port", func(t *testing.T) {
+		t.Parallel()
+		byName := portsByName(t, guardTestProxy())
+		if _, ok := byName["metrics"]; ok {
+			t.Error("no admin means no metrics port")
+		}
+	})
+}
+
 func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 	t.Parallel()
 

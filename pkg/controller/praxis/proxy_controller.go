@@ -1134,6 +1134,19 @@ func buildContainerPorts(proxy *praxisv1alpha1.Proxy, primary corev1.IPFamily) [
 			Protocol:      corev1.ProtocolTCP,
 		})
 	}
+	// The metrics listener is scrape-relevant only when pod-network
+	// consumers can reach it: a loopback bind answers nothing through the
+	// pod IP. The named port gives scrapers and future NetworkPolicies a
+	// stable reference that survives renumbering.
+	if proxy.Spec.Admin != nil && proxy.Spec.Admin.MetricsAddress != "" {
+		if parsed, err := parseAdminAddress(proxy.Spec.Admin.MetricsAddress); err == nil && !parsed.IP.IsLoopback() {
+			ports = append(ports, corev1.ContainerPort{
+				Name:          metricsPortName(&proxy.Spec),
+				ContainerPort: parsed.Port,
+				Protocol:      corev1.ProtocolTCP,
+			})
+		}
+	}
 	// The readiness probe targets the controller-rendered readiness
 	// listener when no spec listener is reachable through the pod IP;
 	// declare its port so the probe's named reference resolves.
