@@ -14,6 +14,7 @@ Service the Praxis gateway runtime needs.
 | [Operations](operations.md) | The reload/rollout/scale matrix, rollback semantics, unresolved-reference polling, RBAC footprint, security posture, known limitations. |
 | [File dependencies guide](guides/file-dependencies.md) | ConfigMap walkthrough with HTTP results, ServiceAccount token references, and a TLS client-certificate reference. |
 | [Listener TLS guide](guides/listener-tls.md) | Referencing a certificate Secret on a listener, and what happens on rotation: the update path, the propagation delay, and why no pods roll. |
+| [Observability guide](guides/observability.md) | Metrics, logging and tracing through the Proxy spec: the two admin listeners, module log levels, per-filter timing, and OTLP export — with what rolls and what hot-reloads. |
 | [Deploying an AI Gateway](guides/deploying-an-ai-gateway.md) | The `aigateway.praxis.io` layer: declaring a Tenant and an AIGateway, what the controller provisions, reading `Ready`, and the failure reasons. |
 
 ## Other documentation
