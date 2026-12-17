@@ -560,6 +560,7 @@ func expectRuntimeReady(gom Gomega, ctx context.Context, key client.ObjectKey) {
 	ready := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
 	gom.Expect(ready).NotTo(BeNil())
 	gom.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+	gom.Expect(ready.Reason).To(Equal("DeploymentReady"))
 	gom.Expect(ready.ObservedGeneration).To(Equal(proxy.Generation))
 	deployment := &appsv1.Deployment{}
 	gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())

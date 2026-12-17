@@ -2,7 +2,7 @@ package praxis
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 	"strings"
 	"unicode/utf8"
 
@@ -73,34 +73,72 @@ func validateProxySpec(spec *praxisv1alpha1.ProxySpec) []string {
 		}
 	}
 
-	if adminBindRequiresOptIn(spec.Admin, spec.InsecureOptions) {
-		errs = append(errs, fmt.Sprintf(
-			"spec.admin.address: %q binds the admin interface, which performs no authentication, beyond loopback; set spec.insecureOptions.allowPublicAdmin or bind a loopback address",
-			spec.Admin.Address))
+	if spec.Admin != nil {
+		errs = append(errs, validateAdminBinds(spec)...)
 	}
-
 	return errs
 }
 
-// adminBindRequiresOptIn reports whether the spec binds the admin
-// interface beyond loopback without opting in: the Praxis runtime
-// rejects non-loopback admin binds at startup without its
-// allow_public_admin option, so publishing them would crash-loop the
-// runtime. Loopback follows the runtime's rule — 127.0.0.0/8, ::1, and
-// IPv4-mapped loopback addresses.
-func adminBindRequiresOptIn(admin *praxisv1alpha1.Admin, options *praxisv1alpha1.InsecureOptions) bool {
-	if admin == nil {
+// Validate both sockets before publishing a configuration Praxis would refuse.
+func validateAdminBinds(spec *praxisv1alpha1.ProxySpec) []string {
+	var errs []string
+	var management netip.AddrPort
+	binds := []struct{ field, address string }{
+		{"address", spec.Admin.Address},
+		{"metricsAddress", spec.Admin.MetricsAddress},
+	}
+	for _, bind := range binds {
+		if bind.address == "" {
+			continue
+		}
+		addr, err := parseAdminAddress(bind.address)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("spec.admin.%s: %q is not a valid bind address: %v", bind.field, bind.address, err))
+			continue
+		}
+		if bind.field == "address" {
+			management = addr
+			if !addr.Addr().IsLoopback() && !allowPublicAdmin(spec.InsecureOptions) {
+				errs = append(errs, fmt.Sprintf("spec.admin.address: %q binds the admin interface, which performs no authentication, beyond loopback; set spec.insecureOptions.allowPublicAdmin or bind a loopback address", bind.address))
+			}
+		} else if addr.Port() == 0 {
+			errs = append(errs, "spec.admin.metricsAddress: port 0 outside 1-65535")
+		} else if management.IsValid() && addressesOverlap(addr, management) {
+			errs = append(errs, "spec.admin.address and spec.admin.metricsAddress overlap")
+		}
+		for index, listener := range spec.Listeners {
+			if listener.Port != int32(addr.Port()) {
+				continue
+			}
+			ip, err := netip.ParseAddr(listenerBindAddress(listener))
+			if err == nil && addressesOverlap(addr, netip.AddrPortFrom(ip.Unmap(), addr.Port())) {
+				errs = append(errs, fmt.Sprintf("spec.admin.%s overlaps spec.listeners[%d] (%q)", bind.field, index, listener.Name))
+			}
+		}
+	}
+	return errs
+}
+
+func allowPublicAdmin(options *praxisv1alpha1.InsecureOptions) bool {
+	return options != nil && options.AllowPublicAdmin != nil && *options.AllowPublicAdmin
+}
+
+// Praxis treats the IPv6 wildcard as dual-stack and the IPv4 wildcard as IPv4-only.
+func addressesOverlap(a, b netip.AddrPort) bool {
+	if a.Port() != b.Port() {
 		return false
 	}
-	host, _, err := net.SplitHostPort(admin.Address)
-	if err != nil {
-		return true
+	x, y := a.Addr(), b.Addr()
+	return x == y || x == netip.IPv6Unspecified() || y == netip.IPv6Unspecified() ||
+		(x.Is4() && y.Is4() && (x.IsUnspecified() || y.IsUnspecified()))
+}
+
+func parseAdminAddress(raw string) (netip.AddrPort, error) {
+	addr, err := netip.ParseAddrPort(raw)
+	if err != nil || addr.Addr().Zone() != "" {
+		return netip.AddrPort{}, fmt.Errorf("expected an IPv4 or bracketed IPv6 literal and a numeric port in range 0-65535")
 	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		return false
-	}
-	return options == nil || options.AllowPublicAdmin == nil || !*options.AllowPublicAdmin
+	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), nil
 }
 
 func joinValidationErrors(errs []string) string {

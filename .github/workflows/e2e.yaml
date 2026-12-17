@@ -24,7 +24,7 @@ permissions: {}
 jobs:
   test-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
@@ -64,7 +64,7 @@ jobs:
 
   test-e2e-ipv6:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
@@ -90,7 +90,7 @@ jobs:
         run: make kind-up-ipv6
 
       - name: E2E tests
-        run: make test-e2e
+        run: make test-e2e KIND_CLUSTER_NAME=gateway-controller-ipv6
 
       - name: Manager logs
         if: failure()

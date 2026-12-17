@@ -424,10 +424,14 @@ func TestValidateProxySpec_AdminBind(t *testing.T) {
 			wantMsg:  "10.0.0.5:19901",
 		},
 		{
-			name:     "hostname admin binds are not loopback",
+			// Hostnames stopped being a loopback question when the parse gate
+			// landed: a non-IP-literal host can never bind, so it is rejected
+			// regardless of the opt-in. Previously the opt-in let it through
+			// and the runtime crash-looped.
+			name:     "hostname admin bind is not an IP literal",
 			spec:     adminSpec(admin("localhost:19901"), nil),
 			wantErrs: 1,
-			wantMsg:  "allowPublicAdmin",
+			wantMsg:  "not a valid bind address",
 		},
 		{name: "public admin bind with the opt-in", spec: adminSpec(admin("0.0.0.0:19901"), optIn(true)), wantErrs: 0},
 		{
@@ -445,6 +449,62 @@ func TestValidateProxySpec_AdminBind(t *testing.T) {
 			wantMsg:  "allowPublicAdmin",
 		},
 		{name: "loopback admin bind with the opt-in stays valid", spec: adminSpec(admin("127.0.0.1:19901"), optIn(true)), wantErrs: 0},
+		{
+			name: "scheme-ful address is rejected even with the opt-in",
+			spec: adminSpec(
+				&praxisv1alpha1.Admin{Address: "https://127.0.0.1:19901"},
+				&praxisv1alpha1.InsecureOptions{AllowPublicAdmin: new(true)},
+			),
+			wantErrs: 1,
+			wantMsg:  "not a valid bind address",
+		},
+		{
+			name: "hostname address is rejected even with the opt-in",
+			spec: adminSpec(
+				&praxisv1alpha1.Admin{Address: "localhost:19901"},
+				&praxisv1alpha1.InsecureOptions{AllowPublicAdmin: new(true)},
+			),
+			wantErrs: 1,
+			wantMsg:  "not a valid bind address",
+		},
+		{
+			name:     "port zero address",
+			spec:     adminSpec(&praxisv1alpha1.Admin{MetricsAddress: "127.0.0.1:0"}, nil),
+			wantErrs: 1,
+			wantMsg:  "outside 1-65535",
+		},
+		{
+			name:     "out-of-range port address",
+			spec:     adminSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:70000"}, nil),
+			wantErrs: 1,
+			wantMsg:  "0-65535",
+		},
+		{
+			name:     "unparseable metrics address",
+			spec:     adminSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "localhost:19902"}, nil),
+			wantErrs: 1,
+			wantMsg:  "spec.admin.metricsAddress",
+		},
+		{
+			name:     "metrics-only non-loopback without the opt-in passes: the metrics listener has no loopback rule",
+			spec:     adminSpec(&praxisv1alpha1.Admin{MetricsAddress: "0.0.0.0:19902"}, nil),
+			wantErrs: 0,
+		},
+		{name: "same admin and metrics socket", spec: adminSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:9901", MetricsAddress: "127.0.0.1:9901"}, nil), wantErrs: 1, wantMsg: "overlap"},
+		{name: "metrics conflicts with data listener", spec: adminSpec(&praxisv1alpha1.Admin{MetricsAddress: "0.0.0.0:8080"}, nil), wantErrs: 1, wantMsg: "overlap"},
+		{name: "management conflicts with data wildcard", spec: adminSpec(admin("127.0.0.1:8080"), nil), wantErrs: 1, wantMsg: "overlap"},
+		{name: "IPv6 wildcard includes IPv4", spec: adminSpec(&praxisv1alpha1.Admin{MetricsAddress: "[::]:8080"}, nil), wantErrs: 1, wantMsg: "overlap"},
+		{name: "IPv4 wildcard excludes IPv6 loopback", spec: adminSpec(admin("[::1]:8080"), nil)},
+		{name: "mapped IP conflicts", spec: adminSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:9901", MetricsAddress: "[::ffff:127.0.0.1]:9901"}, nil), wantErrs: 1, wantMsg: "overlap"},
+		{name: "distinct addresses on one port", spec: adminSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:9901", MetricsAddress: "127.0.0.2:9901"}, nil)},
+		{name: "bracketed IPv4", spec: adminSpec(admin("[127.0.0.1]:9901"), nil), wantErrs: 1},
+		{name: "signed port", spec: adminSpec(&praxisv1alpha1.Admin{MetricsAddress: "127.0.0.1:+9901"}, nil), wantErrs: 1},
+		{name: "existing ephemeral management port", spec: adminSpec(admin("127.0.0.1:0"), nil)},
+		{
+			name:     "valid addresses pass",
+			spec:     adminSpec(&praxisv1alpha1.Admin{Address: "127.0.0.1:19901", MetricsAddress: "0.0.0.0:19902"}, nil),
+			wantErrs: 0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -459,6 +519,56 @@ func TestValidateProxySpec_AdminBind(t *testing.T) {
 				if !strings.Contains(joined, tt.wantMsg) {
 					t.Errorf("expected error containing %q, got %q", tt.wantMsg, joined)
 				}
+			}
+		})
+	}
+}
+
+func TestParseAdminAddress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		addr     string
+		wantIP   string // empty means an error is expected
+		wantPort int32
+		wantErr  string
+	}{
+		{name: "IPv4 loopback", addr: "127.0.0.1:19901", wantIP: "127.0.0.1", wantPort: 19901},
+		{name: "IPv4 wildcard", addr: "0.0.0.0:9902", wantIP: "0.0.0.0", wantPort: 9902},
+		{name: "IPv6 loopback bracketed", addr: "[::1]:9902", wantIP: "::1", wantPort: 9902},
+		{name: "IPv6 wildcard bracketed", addr: "[::]:9902", wantIP: "::", wantPort: 9902},
+		{name: "IPv4-mapped loopback", addr: "[::ffff:127.0.0.1]:9902", wantIP: "127.0.0.1", wantPort: 9902},
+		{name: "missing port", addr: "127.0.0.1", wantErr: "expected an IPv4 or bracketed IPv6 literal"},
+		{name: "port zero", addr: "127.0.0.1:0", wantIP: "127.0.0.1"},
+		{name: "port above range", addr: "127.0.0.1:70000", wantErr: "expected an IPv4 or bracketed IPv6 literal"},
+		{name: "non-numeric port", addr: "127.0.0.1:http", wantErr: "expected an IPv4 or bracketed IPv6 literal"},
+		{name: "hostname host", addr: "localhost:9901", wantErr: "expected an IPv4 or bracketed IPv6 literal"},
+		{name: "scheme-ful paste", addr: "https://127.0.0.1:9901", wantErr: "expected an IPv4 or bracketed IPv6 literal"},
+		{name: "empty host", addr: ":9901", wantErr: "expected an IPv4 or bracketed IPv6 literal"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := parseAdminAddress(tt.addr)
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got %+v", tt.wantErr, parsed)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("expected error containing %q, got %q", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := parsed.Addr().String(); got != tt.wantIP {
+				t.Errorf("expected ip %q, got %q", tt.wantIP, got)
+			}
+			if int32(parsed.Port()) != tt.wantPort {
+				t.Errorf("expected port %d, got %d", tt.wantPort, parsed.Port())
 			}
 		})
 	}

@@ -17,8 +17,8 @@ ConfigMap names. A change to `publishedRevision` alone does not trigger a rollou
 | Hash | Inputs | Purpose |
 |---|---|---|
 | Desired/published revision | Rendered main configuration, `spec.image`, `spec.secretEnv` declarations, `spec.serviceAccountName`, and the canonical token projection plan. | `status.desiredRevision` records publication intent. The same hash becomes `status.publishedRevision` after publication succeeds. |
-| Startup revision | `spec.listeners`, `spec.admin`, `spec.insecureOptions`, image, Secret environment declarations, ServiceAccount name, and the canonical token projection plan. | Written to the Pod template's `praxis.io/startup-revision` annotation. A changed value triggers a rollout. |
-| Mount-layout key | File source kinds, namespaces and names, consuming chains, selected keys, whole-source selections, mount paths, generated Policy document filenames, ServiceAccount name, and the canonical token projection plan. | Determines generated ConfigMap names. Changed names change the Pod template's volume references and trigger a rollout. |
+| Startup revision | `spec.listeners`, `spec.admin`, `spec.insecureOptions`, image, Secret environment declarations, ServiceAccount name, and the canonical token projection plan, plus `spec.runtime.logging` and `spec.telemetry` **when set** — unset fields contribute nothing, so a controller upgrade does not roll proxies that use neither. | Written to the Pod template's `praxis.io/startup-revision` annotation. A changed value triggers a rollout. |
+| Mount-layout key | File source kinds, namespaces and names, consuming chains, selected keys, whole-source selections, mount paths, generated Policy document filenames, ServiceAccount name, the canonical token projection plan, metrics bind and collector endpoint. | Determines generated ConfigMap names. Changed names change the Pod template's volume references and trigger a rollout. |
 
 The desired/published revision hashes the rendered **main** configuration, not
 every mounted file. Referenced Secret and ConfigMap contents, issued token values,
@@ -26,6 +26,11 @@ and generated Policy document contents are excluded from all three hashes.
 Listener TLS mounts are covered by the startup revision rather than the
 mount-layout key. File projections and Policy document filenames are sorted;
 validation-only required keys are excluded from the layout key.
+
+A change to `admin.metricsAddress` or `telemetry.otlpEndpoint` selects a new
+ConfigMap pair. A pod restarting during the rollout keeps its old configuration
+alongside its original readiness probe and Secret references. The controller
+prunes superseded ConfigMaps after the rollout completes.
 
 The controller computes `desiredRevision` before publication and assigns
 `publishedRevision` after the configuration, Deployment and Service writes
@@ -50,7 +55,11 @@ publication succeeds.
 | Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options (with file projections and Policy document filenames unchanged); `clusters` | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
 | Inline-filter or Policy `files` — a change to effective sources, selected keys or mount paths | New layout-keyed ConfigMaps and pod template | **Rollout**: publish a new main configuration and, where needed, documents ConfigMap so surviving pods do not reload paths they cannot mount. Retain the previous ConfigMaps until rollout convergence. Reordering file declarations alone preserves the layout and projection order. |
 | Generated Policy document filenames — adding, removing or changing a mounted document path | New layout-keyed ConfigMaps and pod template | **Rollout**: keep the main configuration and its referenced documents together for each layout. |
-| `listeners` (name, port, bind, TLS), `admin`, `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
+| `listeners` (name, port, bind, TLS), `admin` (either address), `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
+| `runtime.logging` (output, nonBlocking) | Pod template change (startup revision) | **Rollout**: the runtime initializes its log subscriber once per process; a reload validates the block but does not re-initialize it. |
+| `telemetry` (serviceName, otlpEndpoint, samplingRatePpm) | Pod template change (startup revision) | **Rollout**: the runtime initializes its tracing provider once per process and ignores telemetry changes on reload, so the rollout is the only signal an edit took effect. |
+| `runtime.logOverrides` | ConfigMap update only | **Hot reload**: the config watcher re-applies module levels without restarting pods. Reordering the list also renders identical config. |
+| `metrics.filterDuration` | ConfigMap update only | **Hot reload**: the config watcher re-applies metric collection settings without restarting pods. |
 | `serviceAccountName` | All three hashes change; Pod ServiceAccount and ConfigMap references change | **Rollout**: replacement pods use the new identity. |
 | `serviceAccountTokens` — add, remove or rename a projection; change its audience or effective requested lifetime | All three hashes and token projection volumes change | **Rollout**: replacement pods use the new projection declarations. |
 | Reorder token declarations, or replace an omitted lifetime with `expirationSeconds: 3600` | Canonical token plan stays unchanged | None — no hash or Pod template change. |
@@ -271,10 +280,11 @@ missing, the cache never syncs, the manager exits on the two-minute
 only the Secret path. Both probes are liveness/readiness pings and do not
 distinguish this state.
 
-The admin interface of the Praxis runtime performs no authentication; the
-controller only publishes non-loopback admin binds when
-`insecureOptions.allowPublicAdmin` is set (see the
-[API reference](api-reference.md#admin-and-insecure-options)).
+The management and metrics listeners are unauthenticated. Publishing a
+non-loopback management address requires `insecureOptions.allowPublicAdmin`.
+The separate metrics listener accepts non-loopback binds independently.
+Restrict access to trusted scrapers. See the
+[API reference](api-reference.md#admin-and-insecure-options).
 
 The other `insecureOptions` — `allowPrivateEndpoints` and
 `allowPrivateUpstreams` — relax the runtime's private-address (SSRF)

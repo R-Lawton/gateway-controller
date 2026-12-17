@@ -275,8 +275,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	// mounted. The layout covers file projections and the generated policy
 	// document names: changing a config_path must publish a fresh pair so it
 	// cannot race independent ConfigMap volume updates in running pods.
-	layoutKey, err := mountLayoutKey(rendered.Projections, slices.Collect(maps.Keys(rendered.PolicyDocuments)),
-		proxy.Spec.ServiceAccountName, rendered.TokenProjections)
+	layoutKey, err := publicationLayoutKey(rendered, &proxy.Spec)
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
@@ -661,9 +660,31 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 	return unresolved
 }
 
+// An old pod restarting during a rollout still has its original probe and
+// Secret references. Keep its config paired with them when a metrics bind
+// moves the readiness port or the collector destination changes.
+func publicationLayoutKey(rendered *renderedConfig, spec *praxisv1alpha1.ProxySpec) (string, error) {
+	layout, err := mountLayoutKey(rendered.Projections, slices.Collect(maps.Keys(rendered.PolicyDocuments)),
+		spec.ServiceAccountName, rendered.TokenProjections)
+	if err != nil {
+		return "", err
+	}
+	var metricsAddress, endpoint string
+	if spec.Admin != nil {
+		metricsAddress = spec.Admin.MetricsAddress
+	}
+	if spec.Telemetry != nil {
+		endpoint = spec.Telemetry.OTLPEndpoint
+	}
+	if metricsAddress == "" && endpoint == "" {
+		return layout, nil
+	}
+	return computeRevision(layout, metricsAddress, endpoint)
+}
+
 // configMapName returns the name the config ConfigMap publishes under.
-// layoutKey is the mount-layout key mountLayoutKey derives from the proxy's
-// planned file projections, policy documents, identity and token projections.
+// layoutKey is the key publicationLayoutKey derives from the proxy's
+// mounts, identity, metrics bind and collector endpoint.
 // A layout change selects a fresh ConfigMap for the new Deployment template.
 func configMapName(proxy *praxisv1alpha1.Proxy, layoutKey string) string {
 	return proxy.Name + "-config-" + layoutKey
@@ -1111,8 +1132,8 @@ func projectionVolumeName(proj sourceProjection) string {
 }
 
 // buildReadinessProbe gates pod readiness on Praxis actually serving.
-// The runtime has no dedicated health endpoint, so the probe is a TCP
-// connect against a listener the kubelet can reach through the pod IP
+// The metrics and health listener is optional. The probe uses a TCP
+// connection to a listener the kubelet can reach through the pod IP
 // (it dials the pod IP from the node): the first listener bound to a
 // wildcard of the pod network's primary family. Listeners bound to
 // specific addresses such as loopback, or to a wildcard of a family the
@@ -1126,7 +1147,7 @@ func buildReadinessProbe(proxy *praxisv1alpha1.Proxy, primary corev1.IPFamily) *
 	if len(proxy.Spec.Listeners) == 0 {
 		return nil
 	}
-	portName := readinessListenerName(&proxy.Spec)
+	portName := listenerPortName(&proxy.Spec, readinessListenerBase)
 	if reachable := podIPListener(&proxy.Spec, primary); reachable != nil {
 		portName = reachable.Name
 	}
@@ -1160,12 +1181,25 @@ func buildContainerPorts(proxy *praxisv1alpha1.Proxy, primary corev1.IPFamily) [
 			Protocol:      corev1.ProtocolTCP,
 		})
 	}
+	// The metrics listener is scrape-relevant only when pod-network
+	// consumers can reach it: a loopback bind answers nothing through the
+	// pod IP. The named port gives scrapers and future NetworkPolicies a
+	// stable reference that survives renumbering.
+	if proxy.Spec.Admin != nil && proxy.Spec.Admin.MetricsAddress != "" {
+		if parsed, err := parseAdminAddress(proxy.Spec.Admin.MetricsAddress); err == nil && podIPWildcard(parsed.Addr().AsSlice(), primary) {
+			ports = append(ports, corev1.ContainerPort{
+				Name:          listenerPortName(&proxy.Spec, metricsPortBase),
+				ContainerPort: int32(parsed.Port()),
+				Protocol:      corev1.ProtocolTCP,
+			})
+		}
+	}
 	// The readiness probe targets the controller-rendered readiness
 	// listener when no spec listener is reachable through the pod IP;
 	// declare its port so the probe's named reference resolves.
 	if podIPListener(&proxy.Spec, primary) == nil {
 		ports = append(ports, corev1.ContainerPort{
-			Name:          readinessListenerName(&proxy.Spec),
+			Name:          listenerPortName(&proxy.Spec, readinessListenerBase),
 			ContainerPort: readinessPort(&proxy.Spec),
 			Protocol:      corev1.ProtocolTCP,
 		})

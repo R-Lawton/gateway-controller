@@ -1,5 +1,6 @@
 resources:
   - proxy/proxy.yaml
   - proxy/policy.yaml
+  - proxy/observability.yaml
   - aigateway/tenant.yaml
   - aigateway/aigateway.yaml

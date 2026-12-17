@@ -34,6 +34,10 @@ const (
 const (
 	readinessListenerBase = "readiness"
 	defaultReadinessPort  = 19902
+	metricsPortBase       = "metrics"
+	// samplingRatePpmDenominator converts parts per million to the 0..1
+	// ratio the runtime's telemetry section expects: 1000000 is 100%.
+	samplingRatePpmDenominator = 1_000_000
 	// readinessFilterType is the single filter of the readiness
 	// listener's health-only chain. The Praxis configuration reference
 	// documents static_response for exactly this use — "useful for
@@ -86,7 +90,10 @@ func podIPBind(bindAddress *string, primary corev1.IPFamily) bool {
 	if bindAddress == nil {
 		return primary == corev1.IPv4Protocol
 	}
-	ip := net.ParseIP(*bindAddress)
+	return podIPWildcard(net.ParseIP(*bindAddress), primary)
+}
+
+func podIPWildcard(ip net.IP, primary corev1.IPFamily) bool {
 	if ip == nil || !ip.IsUnspecified() {
 		return false
 	}
@@ -109,15 +116,19 @@ func podIPListener(spec *praxisv1alpha1.ProxySpec, primary corev1.IPFamily) *pra
 	return nil
 }
 
-// readinessListenerName returns the name of the controller-rendered
-// readiness listener, avoiding the spec listener names so the rendered
-// config keeps unique listener names.
-func readinessListenerName(spec *praxisv1alpha1.ProxySpec) string {
+func listenerBindAddress(listener praxisv1alpha1.Listener) string {
+	if listener.BindAddress != nil {
+		return *listener.BindAddress
+	}
+	return defaultBindAddress
+}
+
+func listenerPortName(spec *praxisv1alpha1.ProxySpec, base string) string {
 	taken := make(map[string]bool, len(spec.Listeners))
 	for _, listener := range spec.Listeners {
 		taken[listener.Name] = true
 	}
-	return uniqueName(readinessListenerBase, taken)
+	return uniqueName(base, taken)
 }
 
 // readinessChainName returns the name of the readiness listener's
@@ -143,16 +154,24 @@ func uniqueName(base string, taken map[string]bool) string {
 
 // readinessPort returns the port of the controller-rendered readiness
 // listener: the default readiness port, or the next free port when a spec
-// listener or the admin interface already binds it.
+// listener or an admin interface already binds it. Both admin addresses
+// count: the metrics listener binds at startup like the management API, so
+// an unreserved collision would render two listeners onto one port and
+// crash-loop the pod. Validation rejects unparseable addresses before the
+// render, so a parse failure here is skipped defensively rather than
+// blocking the reservation.
 func readinessPort(spec *praxisv1alpha1.ProxySpec) int32 {
 	used := make(map[int32]bool, len(spec.Listeners))
 	for _, listener := range spec.Listeners {
 		used[listener.Port] = true
 	}
 	if spec.Admin != nil {
-		if _, port, err := net.SplitHostPort(spec.Admin.Address); err == nil {
-			if parsed, err := strconv.ParseInt(port, 10, 32); err == nil {
-				used[int32(parsed)] = true
+		for _, addr := range []string{spec.Admin.Address, spec.Admin.MetricsAddress} {
+			if addr == "" {
+				continue
+			}
+			if parsed, err := parseAdminAddress(addr); err == nil {
+				used[int32(parsed.Port())] = true
 			}
 		}
 	}
@@ -225,7 +244,7 @@ func renderReadinessListener(spec *praxisv1alpha1.ProxySpec, primary corev1.IPFa
 		listenerTLS = renderListenerTLS(&spec.Listeners[0])
 	}
 	return nativeListener{
-		Name:         readinessListenerName(spec),
+		Name:         listenerPortName(spec, readinessListenerBase),
 		Address:      net.JoinHostPort(readinessWildcard(primary), strconv.FormatInt(int64(readinessPort(spec)), 10)),
 		FilterChains: []string{readinessChainName(spec)},
 		TLS:          listenerTLS,
@@ -234,6 +253,9 @@ func renderReadinessListener(spec *praxisv1alpha1.ProxySpec, primary corev1.IPFa
 
 type nativeConfig struct {
 	Admin           *nativeAdmin     `json:"admin,omitempty"`
+	Runtime         *nativeRuntime   `json:"runtime,omitempty"`
+	Metrics         *nativeMetrics   `json:"metrics,omitempty"`
+	Telemetry       *nativeTelemetry `json:"telemetry,omitempty"`
 	InsecureOptions *nativeInsecure  `json:"insecure_options,omitempty"`
 	Clusters        []map[string]any `json:"clusters,omitempty"`
 	Listeners       []nativeListener `json:"listeners"`
@@ -241,7 +263,84 @@ type nativeConfig struct {
 }
 
 type nativeAdmin struct {
-	Address string `json:"address"`
+	Address        string `json:"address,omitempty"`
+	MetricsAddress string `json:"metrics_address,omitempty"`
+}
+
+// nativeRuntime mirrors the process-wide runtime section. Only the logging
+// block and per-module log levels are exposed; writing logs to a file is
+// deliberately not supported in a container, where the platform captures
+// and rotates stdout/stderr.
+type nativeRuntime struct {
+	Logging      *nativeLogging    `json:"logging,omitempty"`
+	LogOverrides map[string]string `json:"log_overrides,omitempty"`
+}
+
+// nativeLogging is the log destination and write mechanics the tracing
+// subscriber reads once per process; module levels live in log_overrides.
+type nativeLogging struct {
+	Output      *string `json:"output,omitempty"`
+	NonBlocking *bool   `json:"non_blocking,omitempty"`
+}
+
+// nativeMetrics mirrors the Prometheus metric collection toggles. Only the
+// per-filter timing summary is exposed; the label-dimension settings are
+// startup-only in the runtime and stay out of the API.
+type nativeMetrics struct {
+	FilterDuration *bool `json:"filter_duration,omitempty"`
+}
+
+// nativeTelemetry mirrors the OTLP export section. It only takes effect in
+// a runtime built with the otel feature; exporter credentials travel
+// through secretEnv, never through the rendered config. The runtime holds
+// its tracing provider for the process lifetime: a config reload ignores
+// telemetry changes, so the controller's rollout is the only signal an edit
+// took effect.
+type nativeTelemetry struct {
+	ServiceName  string   `json:"service_name,omitempty"`
+	OTLPEndpoint string   `json:"otlp_endpoint,omitempty"`
+	SamplingRate *float64 `json:"sampling_rate,omitempty"`
+}
+
+// Only effective settings participate in rendering and startup revisions.
+// Explicit false and zero values still override the native defaults.
+func renderLogging(runtime *praxisv1alpha1.ProxyRuntime) *nativeLogging {
+	if runtime == nil || runtime.Logging == nil {
+		return nil
+	}
+	l := runtime.Logging
+	if l.Output == nil && l.NonBlocking == nil {
+		return nil
+	}
+	return &nativeLogging{Output: l.Output, NonBlocking: l.NonBlocking}
+}
+
+func renderRuntime(runtime *praxisv1alpha1.ProxyRuntime) *nativeRuntime {
+	if runtime == nil {
+		return nil
+	}
+	logging := renderLogging(runtime)
+	if logging == nil && len(runtime.LogOverrides) == 0 {
+		return nil
+	}
+	// Admission enforces unique modules. Marshaling the map sorts its keys.
+	overrides := make(map[string]string, len(runtime.LogOverrides))
+	for _, override := range runtime.LogOverrides {
+		overrides[override.Module] = override.Level
+	}
+	return &nativeRuntime{Logging: logging, LogOverrides: overrides}
+}
+
+func renderTelemetry(t *praxisv1alpha1.Telemetry) *nativeTelemetry {
+	if t == nil || (t.ServiceName == "" && t.OTLPEndpoint == "" && t.SamplingRatePpm == nil) {
+		return nil
+	}
+	result := &nativeTelemetry{ServiceName: t.ServiceName, OTLPEndpoint: t.OTLPEndpoint}
+	if t.SamplingRatePpm != nil {
+		rate := float64(*t.SamplingRatePpm) / samplingRatePpmDenominator
+		result.SamplingRate = &rate
+	}
+	return result
 }
 
 type nativeInsecure struct {
@@ -388,7 +487,19 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	}
 
 	if spec.Admin != nil {
-		cfg.Admin = &nativeAdmin{Address: spec.Admin.Address}
+		// Both fields are optional (the Admin CEL rule requires at least
+		// one); omitempty keeps a metrics-only admin from rendering an
+		// empty address key, which the runtime rejects at startup.
+		cfg.Admin = &nativeAdmin{
+			Address:        spec.Admin.Address,
+			MetricsAddress: spec.Admin.MetricsAddress,
+		}
+	}
+
+	cfg.Runtime = renderRuntime(spec.Runtime)
+	cfg.Telemetry = renderTelemetry(spec.Telemetry)
+	if spec.Metrics != nil && spec.Metrics.FilterDuration != nil {
+		cfg.Metrics = &nativeMetrics{FilterDuration: spec.Metrics.FilterDuration}
 	}
 
 	if spec.InsecureOptions != nil {
@@ -413,10 +524,7 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 
 	cfg.Listeners = make([]nativeListener, 0, len(spec.Listeners))
 	for _, listener := range spec.Listeners {
-		bindAddr := defaultBindAddress
-		if listener.BindAddress != nil {
-			bindAddr = *listener.BindAddress
-		}
+		bindAddr := listenerBindAddress(listener)
 		native := nativeListener{
 			Name:         listener.Name,
 			Address:      net.JoinHostPort(bindAddr, strconv.FormatInt(int64(listener.Port), 10)),
@@ -1172,6 +1280,15 @@ func computeStartupRevision(spec *praxisv1alpha1.ProxySpec) (string, error) {
 }
 
 func startupRevisionWithTokens(spec *praxisv1alpha1.ProxySpec, tokens []serviceAccountTokenPlan) (string, error) {
-	return computeRevision(spec.Listeners, spec.Admin, spec.InsecureOptions, spec.Image, spec.SecretEnv,
-		spec.ServiceAccountName, tokens)
+	// Leave the existing revision untouched for proxies without logging
+	// or telemetry. Module overrides and filter timing reload in place.
+	inputs := []any{spec.Listeners, spec.Admin, spec.InsecureOptions, spec.Image,
+		spec.SecretEnv, spec.ServiceAccountName, tokens}
+	if logging := renderLogging(spec.Runtime); logging != nil {
+		inputs = append(inputs, logging)
+	}
+	if telemetry := renderTelemetry(spec.Telemetry); telemetry != nil {
+		inputs = append(inputs, telemetry)
+	}
+	return computeRevision(inputs...)
 }

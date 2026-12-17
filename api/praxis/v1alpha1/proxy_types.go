@@ -77,13 +77,27 @@ type ProxySpec struct {
 	// +listMapKey=name
 	Listeners []Listener `json:"listeners"`
 
-	// admin configures the Praxis admin interface.
+	// admin configures the Praxis admin listeners: the management API and the
+	// health and metrics endpoint.
 	// +optional
 	Admin *Admin `json:"admin,omitempty"`
 
 	// insecureOptions configures insecure runtime options that relax safety defaults.
 	// +optional
 	InsecureOptions *InsecureOptions `json:"insecureOptions,omitempty"`
+
+	// runtime configures process-wide runtime settings such as logging.
+	// +optional
+	Runtime *ProxyRuntime `json:"runtime,omitempty"`
+
+	// metrics configures Prometheus metric collection.
+	// +optional
+	Metrics *ProxyMetrics `json:"metrics,omitempty"`
+
+	// telemetry configures OTLP span export. It requires a runtime image
+	// built with the otel feature; without it these settings have no effect.
+	// +optional
+	Telemetry *Telemetry `json:"telemetry,omitempty"`
 }
 
 // ServiceAccountToken declares a projected token for the Proxy's ServiceAccount.
@@ -402,12 +416,25 @@ type ListenerTLS struct {
 	CertificateRef LocalReference `json:"certificateRef"`
 }
 
-// Admin configures the Praxis admin interface.
+// Admin configures the Praxis admin listeners: the management API and the
+// health and metrics endpoint. Either address may be set without the other;
+// at least one must be set.
+// +kubebuilder:validation:XValidation:rule="has(self.address) || has(self.metricsAddress)",message="at least one of address or metricsAddress must be set"
 type Admin struct {
-	// address is the admin bind address and port (e.g. "127.0.0.1:19901").
-	// +kubebuilder:validation:Required
+	// address is the management API bind address and port (e.g. "127.0.0.1:19901"),
+	// serving the /api/* endpoints. It binds only a loopback address unless
+	// insecureOptions.allowPublicAdmin is set.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	Address string `json:"address"`
+	Address string `json:"address,omitempty"`
+
+	// metricsAddress is the health and metrics bind address and port
+	// (e.g. "127.0.0.1:19902"), serving /healthy, /ready and /metrics. It is
+	// an independent listener: setting it does not expose the management API,
+	// and it has no loopback restriction.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	MetricsAddress string `json:"metricsAddress,omitempty"`
 }
 
 // InsecureOptions relaxes safety defaults in the Praxis runtime.
@@ -463,6 +490,101 @@ type ServiceAccountTokenStatus struct {
 	ReferenceCount *int32 `json:"referenceCount,omitempty"`
 	// observedGeneration is the Proxy generation evaluated.
 	ObservedGeneration int64 `json:"observedGeneration"`
+}
+
+// ProxyRuntime configures process-wide runtime settings.
+type ProxyRuntime struct {
+	// logging configures where process logs are written and how they are
+	// buffered. Changing logging requires a pod restart; logOverrides
+	// hot-reload.
+	// +optional
+	Logging *RuntimeLogging `json:"logging,omitempty"`
+
+	// logOverrides sets per-module log levels on top of the base level
+	// (RUST_LOG, default info). Valid levels are error, warn, info, debug
+	// and trace. Module names are runtime implementation details; an
+	// override for a module that never logs has no effect. Changes
+	// hot-reload without a pod restart.
+	// +optional
+	// +listType=map
+	// +listMapKey=module
+	// +kubebuilder:validation:MaxItems=64
+	LogOverrides []LogOverride `json:"logOverrides,omitempty"`
+}
+
+// RuntimeLogging configures the process log destination and write mechanics.
+type RuntimeLogging struct {
+	// output is the stream process logs are written to. Writing to a file is
+	// deliberately not supported: containers should log to stdout or stderr,
+	// which the platform captures and rotates.
+	// +optional
+	// +kubebuilder:validation:Enum=stdout;stderr
+	Output *string `json:"output,omitempty"`
+
+	// nonBlocking buffers log writes on a background thread so logging never
+	// stalls request handling; a full buffer drops lines. When false,
+	// logging is synchronous.
+	// +optional
+	NonBlocking *bool `json:"nonBlocking,omitempty"`
+}
+
+// LogOverride sets the log level of one runtime module.
+type LogOverride struct {
+	// module is the runtime module path the level applies to
+	// (e.g. "praxis_filter::pipeline"). A module prefix applies to every
+	// module below it. Use identifiers separated by double colons.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$`
+	Module string `json:"module"`
+
+	// level is the log level for the module.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=error;warn;info;debug;trace
+	Level string `json:"level"`
+}
+
+// ProxyMetrics configures Prometheus metric collection.
+type ProxyMetrics struct {
+	// filterDuration enables per-filter hook timing, recorded as the
+	// praxis_filter_duration_seconds summary labeled by filter, phase and
+	// stream. Explicit false is honored. Changes hot-reload.
+	// +optional
+	FilterDuration *bool `json:"filterDuration,omitempty"`
+}
+
+// Telemetry configures OTLP trace export. It requires a runtime image built
+// with the otel feature; without it these settings have no effect. Exporter
+// credentials must be supplied through secretEnv (for example
+// OTEL_EXPORTER_OTLP_HEADERS), never through this spec.
+type Telemetry struct {
+	// serviceName identifies this proxy in exported spans.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`[^\s\p{Z}\x{0085}\x{000B}]`
+	ServiceName string `json:"serviceName,omitempty"`
+
+	// otlpEndpoint is the OTLP collector destination
+	// (e.g. "http://otel-collector.observability:4317"). Use an HTTP or HTTPS
+	// URL without userinfo, query or fragment. Use HTTPS and secretEnv
+	// for authenticated collectors. The URL is stored in a ConfigMap.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https?://[^/@?#\s\p{Z}\p{Cc}]+(/[^\s?#\p{Z}\p{Cc}]*)?$`
+	OTLPEndpoint string `json:"otlpEndpoint,omitempty"`
+
+	// samplingRatePpm is the fraction of new root spans that are sampled,
+	// in parts per million: 1000000 samples every new root span, 1 samples
+	// one in a million, and 0 samples no new roots. A sampled inbound
+	// parent is always honored, so 0 still follows propagated trace
+	// context. The runtime receives the rate as a 0..1 ratio.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000
+	SamplingRatePpm *int32 `json:"samplingRatePpm,omitempty"`
 }
 
 // ProxyStatus reports published and serving revision state. Every field

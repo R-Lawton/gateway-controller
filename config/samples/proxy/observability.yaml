@@ -1,0 +1,66 @@
+# Observability demonstration: admin listeners, process logging with
+# per-module levels, per-filter timing, and OTLP span export, combined with
+# an inline observability filter chain. Self-contained — no Secrets or
+# Policies required. See docs/guides/observability.md for the walkthrough.
+apiVersion: praxis.io/v1alpha1
+kind: Proxy
+metadata:
+  name: observability
+  namespace: praxis-system
+spec:
+  # The pinned image includes admin-api and config-reload. To export spans,
+  # switch to a build with otel as described in the observability guide.
+  image: ghcr.io/praxis-proxy/praxis@sha256:02a5e7f8b7999516e5311cb80deb40b43dd30ef98e0a1a8c92d6d6fdd15ace2b
+  replicas: 1
+  admin:
+    # Health and metrics listener (/healthy, /ready, /metrics). Bound to the
+    # wildcard so Prometheus pod scraping reaches it; restrict with network
+    # controls. Use "[::]:19902" for IPv6-primary clusters.
+    # The management API (admin.address) stays unset: enabling
+    # metrics does not expose it.
+    metricsAddress: "0.0.0.0:19902"
+  runtime:
+    logging:
+      output: stderr
+      nonBlocking: false
+    logOverrides:
+      # debug on the filter pipeline emits per-hook spans
+      # (filter:<name>:<phase>) alongside the log lines.
+      - module: praxis_filter::pipeline
+        level: debug
+      - module: praxis_protocol
+        level: info
+  metrics:
+    # Per-filter hook timing as praxis_filter_duration_seconds. Hot-reloads.
+    filterDuration: true
+  telemetry:
+    # The collector must exist before spans are exported; see the guide for
+    # a minimal in-cluster Jaeger deployment. This HTTP example has no
+    # credentials. Use HTTPS and secretEnv for authenticated collectors.
+    serviceName: praxis-observability
+    otlpEndpoint: "http://jaeger.praxis-system:4317"
+    # Parent-based sampling, in parts per million: 1000000 samples every
+    # new root span; a sampled inbound traceparent is honored at any rate.
+    samplingRatePpm: 1000000
+  filterChains:
+    - name: observability
+      filters:
+        - name: request-id
+          inlineFilter:
+            type: request_id
+        - name: trace-context
+          inlineFilter:
+            type: trace_context
+        - name: access-log
+          inlineFilter:
+            type: access_log
+        - name: hello
+          inlineFilter:
+            type: static_response
+            config:
+              status: 200
+              body: "observability sample"
+  listeners:
+    - name: http
+      port: 8080
+      filterChains: [observability]
