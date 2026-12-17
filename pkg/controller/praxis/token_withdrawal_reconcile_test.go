@@ -50,7 +50,7 @@ func TestWithdrawalBeforeReconcileGates(t *testing.T) {
 		}},
 		{name: "cluster family read", fault: "cluster family"},
 		{name: "retained service family", condition: "Programmed", reason: "ServiceFamilyConflict", blockedBy: "Programmed=False (ServiceFamilyConflict)", fault: "family conflict"},
-		{name: "config publication", fault: "config publication"},
+		{name: "config publication", condition: "Programmed", reason: "ConfigMapPublicationFailed", blockedBy: "Programmed=False (ConfigMapPublicationFailed)", message: "configmap", fault: "config publication"},
 		{name: "last declaration and identity", condition: "Accepted", reason: "ValidationError", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
 			p.Spec.ServiceAccountName = ""
 			p.Spec.FilterChains[0].Filters = append(p.Spec.FilterChains[0].Filters, p.Spec.FilterChains[0].Filters[0])
@@ -209,22 +209,18 @@ func assertWithdrawalGate(t *testing.T, tc withdrawalGateCase, r *ProxyReconcile
 			if !errors.Is(err, injected) {
 				t.Fatalf("outcome %q error %v", outcome, err)
 			}
-		} else {
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got praxisv1alpha1.Proxy
-			if err := cl.Get(ctx, key, &got); err != nil {
-				t.Fatal(err)
-			}
-			cond := apimeta.FindStatusCondition(got.Status.Conditions, tc.condition)
-			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tc.reason || !strings.Contains(strings.ToLower(cond.Message), tc.message) {
-				t.Fatalf("outcome %q condition %+v", outcome, cond)
-			}
+		} else if err != nil {
+			t.Fatal(err)
 		}
 		var current praxisv1alpha1.Proxy
 		if err := cl.Get(ctx, key, &current); err != nil {
 			t.Fatal(err)
+		}
+		if tc.condition != "" {
+			cond := apimeta.FindStatusCondition(current.Status.Conditions, tc.condition)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tc.reason || !strings.Contains(strings.ToLower(cond.Message), tc.message) {
+				t.Fatalf("outcome %q condition %+v", outcome, cond)
+			}
 		}
 		if current.Status.PublishedRevision != published {
 			t.Fatal("published revision changed")

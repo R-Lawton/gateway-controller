@@ -38,6 +38,11 @@ import (
 )
 
 const (
+	reasonConfigMapPublicationFailed       = "ConfigMapPublicationFailed"
+	reasonPolicyDocumentsPublicationFailed = "PolicyDocumentsPublicationFailed"
+	reasonDeploymentPublicationFailed      = "DeploymentPublicationFailed"
+	reasonServicePublicationFailed         = "ServicePublicationFailed"
+
 	containerName                 = "praxis"
 	defaultTerminationGracePeriod = int64(30)
 	// volumeDefaultMode mirrors the mode the API server defaults
@@ -119,6 +124,10 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		}
 		return ctrl.Result{}, "", err
 	}
+	publication := priorPublicationFailure(&proxy)
+	defer func() {
+		r.recorder().observePublication(req.NamespacedName, proxy.UID, publication)
+	}()
 	observation := reconcileStatusObservation{}
 	defer func() {
 		resultErr = errors.Join(resultErr, r.refreshReconcileStatus(ctx, &proxy, observation))
@@ -282,9 +291,27 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	}
 	cmName := configMapName(&proxy, layoutKey)
 
+	// Earlier writes may have succeeded. Report the failed stage without
+	// exposing API error details or advancing the last published revision.
+	publicationFailed := func(stage publicationStage, reason string, cause error) error {
+		publication = publicationWriteFailed
+		r.recorder().recordPublicationFailure(stage)
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               praxisv1alpha1.ConditionTypeProgrammed,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            fmt.Sprintf("Publication failed at stage %s. The controller will retry.", stage),
+			ObservedGeneration: proxy.Generation,
+		})
+		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
+			return errors.Join(cause, fmt.Errorf("patch publication failure: %w", err))
+		}
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		return cause
+	}
+
 	if err := r.reconcileConfigMap(ctx, &proxy, configData, cmName); err != nil {
-		r.recorder().recordPublicationFailure(stageConfigMap)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile configmap: %w", err)
+		return ctrl.Result{}, "", publicationFailed(stageConfigMap, reasonConfigMapPublicationFailed, fmt.Errorf("reconcile configmap: %w", err))
 	}
 
 	// Publish the policy documents the Deployment mounts before it is
@@ -300,8 +327,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	if len(rendered.PolicyDocuments) > 0 {
 		policiesName := policiesConfigMapName(&proxy, layoutKey)
 		if err := r.reconcilePolicyDocuments(ctx, &proxy, policiesName, rendered.PolicyDocuments); err != nil {
-			r.recorder().recordPublicationFailure(stagePolicyDocuments)
-			return ctrl.Result{}, "", fmt.Errorf("reconcile policy documents: %w", err)
+			return ctrl.Result{}, "", publicationFailed(stagePolicyDocuments, reasonPolicyDocumentsPublicationFailed, fmt.Errorf("reconcile policy documents: %w", err))
 		}
 		policyDocsCMName = policiesName
 	}
@@ -312,8 +338,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	}
 	if err := r.reconcileDeployment(ctx, &proxy, startupRevision, cmName, rendered.Projections, policyDocsCMName, primary, rendered.TokenProjections); err != nil {
 		observation.projectionFailure = praxisv1alpha1.TokenProjectionsReasonApplyFailed
-		r.recorder().recordPublicationFailure(stageDeployment)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile deployment: %w", err)
+		return ctrl.Result{}, "", publicationFailed(stageDeployment, reasonDeploymentPublicationFailed, fmt.Errorf("reconcile deployment: %w", err))
 	}
 
 	// A mount-layout change publishes a new ConfigMap name without
@@ -326,29 +351,12 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	}
 
 	if err := r.reconcileService(ctx, &proxy); err != nil {
-		r.recorder().recordPublicationFailure(stageService)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile service: %w", err)
+		return ctrl.Result{}, "", publicationFailed(stageService, reasonServicePublicationFailed, fmt.Errorf("reconcile service: %w", err))
 	}
 	observation.published = true
+	publication = publicationSucceeded
 
-	// PublishedRevision is assigned only after both the Deployment and
-	// Service writes have succeeded — the error returns above skip this
-	// assignment — so it records completed publishes, never partial
-	// ones. DesiredRevision, set before the writes, records intent.
-	proxy.Status.PublishedRevision = revision
-	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-		Type:               praxisv1alpha1.ConditionTypeProgrammed,
-		Status:             metav1.ConditionTrue,
-		Reason:             "ConfigPublished",
-		Message:            "Configuration published to ConfigMap, Deployment, and Service",
-		ObservedGeneration: proxy.Generation,
-	})
-
-	if err := r.updateReadyStatus(ctx, &proxy); err != nil {
-		return ctrl.Result{}, "", err
-	}
-
-	if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
+	if err := r.completePublication(ctx, &proxy, patch); err != nil {
 		return ctrl.Result{}, "", err
 	}
 	observation.readyPersisted = true
@@ -362,6 +370,41 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 
 	result, outcome := publicationResult(rendered.MissingTokenProjections.Total > 0, pendingPrune)
 	return result, outcome, nil
+}
+
+func priorPublicationFailure(proxy *praxisv1alpha1.Proxy) publicationOutcome {
+	programmed := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+	if programmed == nil || programmed.Status != metav1.ConditionFalse {
+		return publicationNotAttempted
+	}
+	switch programmed.Reason {
+	case reasonConfigMapPublicationFailed, reasonPolicyDocumentsPublicationFailed,
+		reasonDeploymentPublicationFailed, reasonServicePublicationFailed:
+		return publicationStoredFailure
+	default:
+		return publicationNotAttempted
+	}
+}
+
+// completePublication assigns PublishedRevision only after all child writes,
+// including the Deployment and Service, have succeeded. A partial publication
+// leaves PublishedRevision at the last successful revision. DesiredRevision,
+// set before the writes, records intent.
+func (r *ProxyReconciler) completePublication(ctx context.Context, proxy *praxisv1alpha1.Proxy, patch client.Patch) error {
+	proxy.Status.PublishedRevision = proxy.Status.DesiredRevision
+	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+		Type:               praxisv1alpha1.ConditionTypeProgrammed,
+		Status:             metav1.ConditionTrue,
+		Reason:             "ConfigPublished",
+		Message:            "Configuration published to ConfigMap, Deployment, and Service",
+		ObservedGeneration: proxy.Generation,
+	})
+	if err := r.updateReadyStatus(ctx, proxy); err != nil {
+		return err
+	}
+	// Even an unchanged cached success must check the resource version.
+	// An earlier attempt may have persisted a failure since that read.
+	return r.Status().Patch(ctx, proxy, patch)
 }
 
 func setProxyValidationConditions(proxy *praxisv1alpha1.Proxy, message string) {

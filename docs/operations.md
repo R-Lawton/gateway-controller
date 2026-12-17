@@ -348,6 +348,7 @@ measured.
 The manager serves Prometheus metrics on plain HTTP port 8080 (disabled by
 default; the shipped Deployment enables it): reconcile outcomes per
 controller, unresolved-reference polling load, failed child publications by
-stage, and policy status-write conflicts by writer. The
+stage, the number of Proxies with failed publications and policy status-write
+conflicts by writer. The
 [README](../README.md#operator-metrics) documents the full set, what each
 metric claims, and how to scrape it.

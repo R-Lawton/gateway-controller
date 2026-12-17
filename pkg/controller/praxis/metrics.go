@@ -14,7 +14,7 @@ import (
 // plane is doing in aggregate): reconcile outcomes — including the
 // terminal-in-status failures that return no error and that
 // controller-runtime's built-in counter records as success — the
-// unresolved-reference poll level, publication failures by stage, and
+// unresolved-reference poll level, failed attempts and affected proxies, and
 // the optimistic-lock contention on shared policy status.
 //
 // Everything is registered on controller-runtime's metrics Registry,
@@ -81,6 +81,11 @@ type metricsRecorder struct {
 	publicationFailures   *prometheus.CounterVec
 	policyStatusConflicts *prometheus.CounterVec
 
+	// Remember successes as well as failures. Stored status can lag the
+	// last write attempt when a status patch conflicts.
+	publicationFailedProxies prometheus.Gauge
+	publications             map[types.NamespacedName]publicationState
+
 	// unresolvedRefs reports the size of unresolvedRefKeys: proxies
 	// whose last reconcile ended in the unresolved-reference requeue.
 	// The map is process state, so the gauge starts empty and is
@@ -107,6 +112,11 @@ func newMetricsRecorder(registerer prometheus.Registerer) *metricsRecorder {
 			Help: "Failed writes of a proxy's child resources, by stage. The reconcile returns an " +
 				"error and the workqueue retries.",
 		}, []string{"stage"}),
+		publicationFailedProxies: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gateway_controller_publication_failed_proxies",
+			Help: "Proxies whose last observed publication attempt failed. Rebuilt as proxies reconcile after startup.",
+		}),
+		publications: make(map[types.NamespacedName]publicationState),
 		policyStatusConflicts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_controller_policy_status_conflicts_total",
 			Help: "Optimistic-lock conflicts while patching policy status, by writer. The workqueue " +
@@ -120,7 +130,7 @@ func newMetricsRecorder(registerer prometheus.Registerer) *metricsRecorder {
 		}),
 		unresolvedRefKeys: make(map[types.NamespacedName]struct{}),
 	}
-	registerer.MustRegister(rec.reconcileOutcomes, rec.publicationFailures,
+	registerer.MustRegister(rec.reconcileOutcomes, rec.publicationFailures, rec.publicationFailedProxies,
 		rec.policyStatusConflicts, rec.unresolvedRefs)
 	return rec
 }
@@ -151,6 +161,12 @@ func (m *metricsRecorder) recordProxyReconcile(key types.NamespacedName, outcome
 		delete(m.unresolvedRefKeys, key)
 	}
 	m.unresolvedRefs.Set(float64(len(m.unresolvedRefKeys)))
+	if outcome == outcomeNotFound {
+		if m.publications[key].failed {
+			m.publicationFailedProxies.Dec()
+		}
+		delete(m.publications, key)
+	}
 }
 
 // recordPolicyReconcile classifies a completed policy reconcile the
@@ -160,6 +176,38 @@ func (m *metricsRecorder) recordPolicyReconcile(outcome reconcileOutcome, err er
 		outcome = outcomeError
 	}
 	m.reconcileOutcomes.WithLabelValues(controllerPolicy, string(outcome)).Inc()
+}
+
+type publicationOutcome int
+
+const (
+	publicationNotAttempted publicationOutcome = iota
+	publicationStoredFailure
+	publicationWriteFailed
+	publicationSucceeded
+)
+
+type publicationState struct {
+	uid    types.UID
+	failed bool
+}
+
+// Only seed from persisted status on the first observation of a Proxy.
+// A replacement can reuse its name without an intervening NotFound.
+func (m *metricsRecorder) observePublication(key types.NamespacedName, uid types.UID, outcome publicationOutcome) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	previous, seen := m.publications[key]
+	if seen && previous.uid == uid && (outcome == publicationNotAttempted || outcome == publicationStoredFailure) {
+		return
+	}
+	failed := outcome == publicationWriteFailed || outcome == publicationStoredFailure
+	m.publications[key] = publicationState{uid: uid, failed: failed}
+	if failed && !previous.failed {
+		m.publicationFailedProxies.Inc()
+	} else if !failed && previous.failed {
+		m.publicationFailedProxies.Dec()
+	}
 }
 
 // recordPublicationFailure counts a failed child-resource write.
