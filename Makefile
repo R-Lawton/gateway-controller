@@ -180,35 +180,9 @@ test-integration: manifests generate setup-envtest ginkgo ## Run integration tes
 # Override for local builds or mirroring.
 E2E_CLIENT_IMAGE ?= curlimages/curl@sha256:8addc281f0ea517409209f76832b6ddc2cabc3264feb1ebbec2a2521ffad24e4
 
-# The published default image has no OTLP exporter. A supplied image must
-# already be available to the cluster, just like a PRAXIS_IMAGE override.
-ifeq ($(strip $(PRAXIS_OTEL_IMAGE)),)
-PRAXIS_OTEL_IMAGE := gateway-controller-praxis-otel:v0.8.0
-test-e2e: load-praxis-otel
-endif
-
-.PHONY: build-praxis-otel
-build-praxis-otel: require-container-engine ## Build the pinned Praxis runtime with OTLP export for tests.
-	$(CONTAINER_ENGINE) build -t "$(PRAXIS_OTEL_IMAGE)" -f test/e2e/praxis-otel.Containerfile test/e2e
-
-.PHONY: load-praxis-otel
-load-praxis-otel: build-praxis-otel kind ## Load the OTLP test runtime into the selected kind cluster.
-	@set -eu; \
-	provider="$$(basename "$(CONTAINER_ENGINE)")"; \
-	if [ "$$provider" = podman ]; then \
-		archive="$$(mktemp -t praxis-otel-XXXXXX.tar)"; \
-		trap 'rm -f "$$archive"' EXIT; \
-		"$(CONTAINER_ENGINE)" tag "localhost/$(PRAXIS_OTEL_IMAGE)" "docker.io/library/$(PRAXIS_OTEL_IMAGE)"; \
-		"$(CONTAINER_ENGINE)" save -o "$$archive" "docker.io/library/$(PRAXIS_OTEL_IMAGE)"; \
-		KIND_EXPERIMENTAL_PROVIDER=podman "$(KIND)" load image-archive "$$archive" --name "$(KIND_CLUSTER_NAME)"; \
-	else \
-		"$(KIND)" load docker-image "$(PRAXIS_OTEL_IMAGE)" --name "$(KIND_CLUSTER_NAME)"; \
-	fi
-
 .PHONY: test-e2e
 test-e2e: ginkgo ## Run e2e tests against a kind cluster (see kind-up).
-	E2E_CLIENT_IMAGE="$(E2E_CLIENT_IMAGE)" PRAXIS_OTEL_IMAGE="$(PRAXIS_OTEL_IMAGE)" \
-		$(GINKGO) $(GINKGO_FLAGS) --timeout=30m ./test/e2e/...
+	E2E_CLIENT_IMAGE="$(E2E_CLIENT_IMAGE)" $(GINKGO) $(GINKGO_FLAGS) --timeout=30m ./test/e2e/...
 
 .PHONY: coverage
 coverage: setup-envtest ## Run unit and integration tests with coverage.

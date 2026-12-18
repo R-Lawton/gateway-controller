@@ -134,14 +134,9 @@ through `secretEnv` and use HTTPS whenever sending them.
 
 Praxis 0.8.0 needs the `otel` build feature to export spans. The standard
 image accepts the configuration and can become Ready without exporting any
-spans. For local kind testing, build the pinned test image and load it into
-the cluster running your Proxy. Adjust the cluster name if needed.
-
-```console
-make load-praxis-otel KIND_CLUSTER_NAME=gateway-controller-dev
-```
-
-Create a test collector and switch the sample Proxy to the local build.
+spans. To try tracing, set `OTEL_IMAGE` to a Praxis image available to
+your cluster with `otel`, `admin-api` and `config-reload` enabled. Then
+create a test collector and switch the sample Proxy to that image.
 
 ```console
 kubectl -n praxis-system create deployment jaeger \
@@ -150,7 +145,7 @@ kubectl -n praxis-system set env deployment/jaeger COLLECTOR_OTLP_ENABLED=true
 kubectl -n praxis-system expose deployment jaeger --port=4317 --name=jaeger
 kubectl -n praxis-system rollout status deployment/jaeger
 kubectl -n praxis-system patch proxy observability --type=merge \
-  -p '{"spec":{"image":"gateway-controller-praxis-otel:v0.8.0"}}'
+  -p "spec: {image: '${OTEL_IMAGE:?Set OTEL_IMAGE to an otel-enabled Praxis image}'}"
 ```
 
 Once the replacement pod is ready, restart the port-forward above and send

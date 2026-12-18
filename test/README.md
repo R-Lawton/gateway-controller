@@ -94,20 +94,13 @@ cluster, with the manager deployed as it ships.
 - **manager_test.go**: the deployed manager becomes available and stays healthy
 - **proxy_test.go**: a Proxy serves traffic, and configuration changes reach
   the runtime
-- **proxy_observability_test.go** checks process logs, filter timing, receipt of
-  OTLP spans, hot reload and pod replacement against a real Proxy and collector.
+- **proxy_observability_test.go** checks metrics, filter timing, access logs,
+  hot reload and pod replacement when the log stream changes.
 
-### Observability runtime
-
-`make test-e2e` builds Praxis v0.8.0 from a pinned commit with the `otel`
-feature and loads it into kind for the observability scenario. The first
-Rust build can take several minutes. Set `KIND_CLUSTER_NAME` to the cluster
-selected by your kubeconfig, including `gateway-controller-ipv6` for the
-IPv6 job. The other scenarios keep their usual runtime.
-
-To use a preloaded or registry-hosted build, set `PRAXIS_OTEL_IMAGE` to a
-pinned image with `otel`, `config-reload` and `admin-api`. This skips the
-local build and load. The collector runs only in the test namespace.
+The pinned Praxis image lacks the OTLP exporter, so the E2E suite does
+not check whether a collector receives spans.
+[praxis-proxy/praxis#1808](https://github.com/praxis-proxy/praxis/issues/1808)
+tracks enabling the exporter in standard builds.
 
 ### Host requirements for the hot-reload scenario
 
