@@ -102,6 +102,35 @@ not check whether a collector receives spans.
 [praxis-proxy/praxis#1808](https://github.com/praxis-proxy/praxis/issues/1808)
 tracks enabling the exporter in standard builds.
 
+### Writing an E2E scenario
+
+The Proxy deletion spec shows the pattern. It records the owned children and
+running workload, deletes the Proxy, then checks that the children disappear
+and the surviving Policy drops its tracking entry. A final check that the
+namespace is still active rules out namespace teardown as the cause.
+See the [Proxy deletion spec](e2e/proxy_deletion_test.go).
+
+1. **Give each `It` one user-visible outcome.** Keep phases together when a
+   later assertion depends on earlier state. Give independent capabilities
+   their own specs.
+2. **Keep the action and its proof visible in the spec.** Use `By` to name
+   meaningful transitions. A reader scanning the `It` block should see what
+   the user does and which observation would make the test fail.
+3. **Establish the baseline that makes the result meaningful.** Before
+   testing collection, observe that the children exist and have the expected
+   owner. Before testing hot reload, observe the original response and
+   record the serving Pod's identity and restart counts.
+4. **Wait for a specific result.** Read fresh state inside `Eventually`,
+   pass the polling context to each request, and bound each wait. When
+   checking deletion by name, require `apierrors.IsNotFound(err)` so a
+   failed API connection cannot satisfy the assertion. Use `Consistently`
+   when the claim is that behaviour holds throughout an observation window.
+5. **Keep helpers close to their callers.** Extract fixture construction,
+   repeated lookups, and diagnostics. Share a helper across specs when they
+   need the same behaviour and handle failures the same way. Register
+   `DeferCleanup` when creating the fixture and collect failure diagnostics
+   before deleting it.
+
 ### Host requirements for the hot-reload scenario
 
 The hot-reload scenario proves the full reload chain: the controller renders

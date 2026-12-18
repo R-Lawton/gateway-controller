@@ -26,7 +26,7 @@ import (
 const proxyTLSPort = int32(18443)
 
 var _ = Describe("TLS-enabled Proxy", func() {
-	It("serves HTTPS validated against the referenced certificate and refuses plaintext", SpecTimeout(5*time.Minute),
+	It("serves HTTPS validated against the referenced certificate and refuses plaintext", SpecTimeout(7*time.Minute),
 		func(ctx context.Context) {
 			image := praxisImage()
 			clientImage := os.Getenv("E2E_CLIENT_IMAGE")
@@ -100,15 +100,20 @@ var _ = Describe("TLS-enabled Proxy", func() {
 
 			By("serving HTTPS the client validates against the referenced certificate")
 			httpsURL := "https://" + serviceDNS + ":" + strconv.FormatInt(int64(proxyTLSPort), 10) + "/"
-			phase, logs := runCurlPod(ctx, namespace.Name, clientImage, caPEM,
-				"curl", "-fsS", "--max-time", "10", "--connect-timeout", "5",
-				"--cacert", curlCAPath, httpsURL)
-			Expect(phase).To(Equal(corev1.PodSucceeded), "validated HTTPS request must succeed, curl output: %s", logs)
-			Expect(logs).To(Equal("v1"))
+			// Deployment readiness can precede EndpointSlice and Service routing
+			// convergence. Wait for validated traffic through the Service too.
+			Eventually(func(gom Gomega, ctx context.Context) {
+				phase, logs := runCurlPod(ctx, namespace.Name, clientImage, caPEM,
+					"curl", "-fsS", "--max-time", "10", "--connect-timeout", "5",
+					"--cacert", curlCAPath, httpsURL)
+				gom.Expect(phase).To(Equal(corev1.PodSucceeded),
+					"validated HTTPS request through the Service must succeed, curl output: %s", logs)
+				gom.Expect(logs).To(Equal("v1"))
+			}).WithContext(ctx).WithTimeout(time.Minute).WithPolling(proxyPollInterval).Should(Succeed())
 
 			By("refusing plaintext HTTP on the TLS listener")
 			httpURL := "http://" + serviceDNS + ":" + strconv.FormatInt(int64(proxyTLSPort), 10) + "/"
-			phase, logs = runCurlPod(ctx, namespace.Name, clientImage, nil,
+			phase, logs := runCurlPod(ctx, namespace.Name, clientImage, nil,
 				"curl", "-fsS", "--max-time", "10", "--connect-timeout", "5", httpURL)
 			Expect(phase).To(Equal(corev1.PodFailed),
 				"a plaintext request must not be served on the TLS listener, curl output: %s", logs)
@@ -123,7 +128,7 @@ var _ = Describe("TLS-enabled Proxy", func() {
 	// The rotated certificate comes from a separate CA, so the trust
 	// anchor the client passes decides whether the request validates and
 	// the assertion is a plain curl exit code.
-	It("serves the rotated certificate after the referenced Secret is updated", SpecTimeout(10*time.Minute),
+	It("serves the rotated certificate after the referenced Secret is updated", SpecTimeout(12*time.Minute),
 		func(ctx context.Context) {
 			image := praxisImage()
 			clientImage := os.Getenv("E2E_CLIENT_IMAGE")
@@ -186,11 +191,14 @@ var _ = Describe("TLS-enabled Proxy", func() {
 			httpsURL := "https://" + serviceDNS + ":" + strconv.FormatInt(int64(proxyTLSPort), 10) + "/"
 
 			By("serving the original certificate")
-			phase, logs := runCurlPod(ctx, namespace.Name, clientImage, originalCAPEM,
-				"curl", "-fsS", "--max-time", "10", "--connect-timeout", "5",
-				"--cacert", curlCAPath, httpsURL)
-			Expect(phase).To(Equal(corev1.PodSucceeded),
-				"the original certificate must validate before rotation, curl output: %s", logs)
+			Eventually(func(gom Gomega, ctx context.Context) {
+				phase, logs := runCurlPod(ctx, namespace.Name, clientImage, originalCAPEM,
+					"curl", "-fsS", "--max-time", "10", "--connect-timeout", "5",
+					"--cacert", curlCAPath, httpsURL)
+				gom.Expect(phase).To(Equal(corev1.PodSucceeded),
+					"the original certificate must validate through the Service before rotation, curl output: %s", logs)
+				gom.Expect(logs).To(Equal("v1"))
+			}).WithContext(ctx).WithTimeout(time.Minute).WithPolling(proxyPollInterval).Should(Succeed())
 
 			// Captured before the rotation to compare against afterwards.
 			// The selector excludes this spec's own curl pods, which share
@@ -228,7 +236,7 @@ var _ = Describe("TLS-enabled Proxy", func() {
 			}).WithContext(ctx).WithTimeout(proxyReloadTimeout).WithPolling(15 * time.Second).Should(Succeed())
 
 			By("no longer serving the superseded certificate")
-			phase, logs = runCurlPod(ctx, namespace.Name, clientImage, originalCAPEM,
+			phase, logs := runCurlPod(ctx, namespace.Name, clientImage, originalCAPEM,
 				"curl", "-fsS", "--max-time", "10", "--connect-timeout", "5",
 				"--cacert", curlCAPath, httpsURL)
 			Expect(phase).To(Equal(corev1.PodFailed),

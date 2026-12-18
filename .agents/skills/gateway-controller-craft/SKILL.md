@@ -391,7 +391,8 @@ Suite selection per `test/README.md`:
   (cluster-admin), kubelet probes, or actual traffic delivery.
 - **E2E (kind, manager as it ships):** RBAC, cleanup and GC, finalizers, real
   rollouts, traffic actually served, config changes reaching the runtime (hot
-  reload).
+  reload). When writing or reviewing a scenario, follow the
+  [E2E authoring standard](../../../test/README.md#writing-an-e2e-scenario).
 
 Rules:
 
