@@ -5,6 +5,9 @@ gateway and how, what happens when things fail, and the resource-access and
 security posture it runs with. The [status reference](status-reference.md)
 covers what status reports; this covers what the controller actually does.
 
+For administrator intervention during a stalled token withdrawal, use the
+[ServiceAccount token withdrawal runbook](runbooks/withdraw-service-account-token.md).
+
 ## Configuration changes: the reload matrix
 
 Kubernetes [triggers a Deployment rollout](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
@@ -358,6 +361,7 @@ measured.
 The manager serves Prometheus metrics on plain HTTP port 8080 (disabled by
 default; the shipped Deployment enables it): reconcile outcomes per
 controller, unresolved-reference polling load, failed child publications by
-stage, and policy status-write conflicts by writer. The
+stage, the number of Proxies with failed publications and policy status-write
+conflicts by writer. The
 [README](../README.md#operator-metrics) documents the full set, what each
 metric claims, and how to scrape it.

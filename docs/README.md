@@ -13,6 +13,7 @@ Service the Praxis gateway runtime needs.
 | [Status reference](status-reference.md) | Every condition type and reason the controllers write, the status fields, and what status deliberately does not claim. |
 | [Operations](operations.md) | The reload/rollout/scale matrix, rollback semantics, unresolved-reference polling, RBAC footprint, security posture, known limitations. |
 | [File dependencies guide](guides/file-dependencies.md) | ConfigMap walkthrough with HTTP results, ServiceAccount token references, and a TLS client-certificate reference. |
+| [Stalled token withdrawal runbook](runbooks/withdraw-service-account-token.md) | Identify and stop old token-bearing Pods, prevent recreation and recover while keeping the projection withdrawn. |
 | [Listener TLS guide](guides/listener-tls.md) | Referencing a certificate Secret on a listener, and what happens on rotation: the update path, the propagation delay, and why no pods roll. |
 | [Ollama model routing guide](guides/ollama-model-routing.md) | Two CPU-only Ollama backends behind a Proxy, with Secret-backed API keys, finance-only model access and streaming requests. |
 | [Observability guide](guides/observability.md) | Metrics, logging and tracing through the Proxy spec: the two admin listeners, module log levels, per-filter timing, and OTLP export — with what rolls and what hot-reloads. |

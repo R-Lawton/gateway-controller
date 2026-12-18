@@ -1,8 +1,9 @@
 # M2 — Proxy-owned service account token projections
 
 Status (2026-12-17): Tasks 2A-1 through 2A-4, 2B-1, 2B-3, 2C-1a,
-2C-1b and 2C-2 are complete. Nine of 13 tasks are complete; 2D-1 through
-2D-4 remain pending. Checkpoints A, B and C are complete. Next: 2D-1.
+2C-1b, 2C-2, revised 2D-1 and 2D-3 are complete. Eleven of 12 active tasks
+are complete; 2D-4 remains pending. Task 2D-2 is retired by the scope decision
+below, not completed. Checkpoints A, B and C are complete. Next: 2D-4.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -31,12 +32,21 @@ guide; task checkboxes below remain the completion record.
 | 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented; inline aliases are added by 2B-1. Runtime token consumption and rotation are not proven. |
 | 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
 | 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented. |
-| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism and controller failure matrix are implemented in 2C-1a/2C-1b; runtime verification remains outstanding. |
+| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism and controller failure matrix are implemented in 2C-1a/2C-1b; real workload withdrawal and recovery are verified in 2D-3. |
 | 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | Complete: withdrawal, reference states/counts, projection/rollout reporting and envtest lifecycle checks are verified. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
-| 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
-| 2D-2 — Rotation proof | Rely on demonstrated rereading and use of the rotated token by the verified consumer in the same Pod. | Pending. Must compare the presented token's digest with the rotated file; successful authentication alone is insufficient. |
-| 2D-3 — Runtime withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Pending. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
-| 2D-4 / checkpoint D — M2 complete | Follow verified examples and the operator runbook, including intervention when old Pods retain token access. | Pending. Requires all M2 checks; neither the alias milestone nor one authenticated request completes M2. |
+| 2D-1 — Generated token configuration | Have the selected ServiceAccount, requested token projection fields and read-only mount settings reflected in generated resources, with matching inline/Policy alias paths. | Complete. Resource/configuration assertions are covered primarily by unit/envtest tests, with a small kind check of workload specifications and ConfigMaps. |
+| 2D-3 — Workload withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Complete. Generated specifications and live rollout/status transitions are verified. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
+| 2D-4 / checkpoint D — M2 complete | Follow verified examples and the operator runbook, including intervention when old Pods retain token access. | Pending. Requires all active M2 checks, including generated configuration and real rollout evidence. |
+
+**Scope decision (2026-12-17):** Controller acceptance ends at identity selection,
+correct projection/read-only mount specifications and rendered aliases,
+workload reconciliation and truthful status. Token issuance, token validity
+and kubelet file materialisation are outside controller acceptance. Real
+rollouts are exercised separately in 2D-3. Guardrails bearer-token delivery, consumer
+authentication and runtime rotation tests are excluded; 2D-2 is retired without
+a completion claim. Runtime reread documentation is not required. The earlier
+NeMo receiver work does not satisfy revised 2D-1 and should be removed rather
+than retained as unused test infrastructure.
 
 ## Outcome and boundaries
 
@@ -296,12 +306,13 @@ they are not additional tasks to implement later.
 | 2B-1 — API and inline token references | 2B-1, 2B-2 |
 | 2B-3 — Policy references and dependency diagnostics | 2B-3, 2B-4 |
 | 2C-2 — Projection status and controller lifecycle | 2C-2, 2C-3 |
-| 2D-1 — Receiver fixture and authenticated request | 2D-1a, 2D-1b |
+| 2D-1 — Real-Pod token projection | Replaces 2D-1a/2D-1b under the scope decision above |
 | 2D-4 — Operator examples and revocation runbook | 2D-4, 2D-5 |
 
 The capability table at the top defines the usability boundaries. Checkpoint B
 is the first controlled-integration point; broader use also requires checkpoint
-C and 2D-1. All later runtime and documentation checks remain mandatory.
+C and revised 2D-1. The active lifecycle and documentation checks below remain
+mandatory; retired runtime-consumer checks do not gate completion.
 
 ### 2A — Workload identity and inventory
 
@@ -782,112 +793,150 @@ separate in `Ready` and `servingReplicas`.
 
 **Limits:** Integration evidence covers the 64-declaration admission limit and
 an existing 65-entry inventory after schema tightening, not cluster-scale
-throughput. Envtest models Deployment status and cannot prove kubelet token
-rotation, real Pod mount removal or credential revocation; those remain in
-2D. Verification applies to the current working files. No git commands,
+throughput. Envtest models Deployment status; real workload rollout observations
+remain in 2D-3. Token validity, file materialisation, filesystem enforcement,
+rotation and credential revocation are outside controller acceptance.
+Verification applies to the current working files. No git commands,
 commits, public updates or clean-checkout `make verify` were performed.
 
 ### 2D — Runtime evidence and documentation
 
-#### Task 2D-1 — Runtime receiver and first authenticated request
+#### Task 2D-1 — Verify generated token resources and configuration
 
-Consolidates original 2D-1a and 2D-1b. Build and load the fixture first, then
-prove a real Proxy uses it. Packaging alone does not complete this task.
+Acceptance covers controller output: ServiceAccount selection, token projection
+fields, read-only mount settings, and inline/Policy paths matching those mounts.
+Most coverage belongs in unit/envtest tests. The small kind scenario inspects
+generated resources and configuration only. It performs no container exec,
+file read/write probe or TokenReview request.
 
-**Receiver fixture:**
+- [x] Verify that the selected ServiceAccount, declared audience/requested
+  lifetime, projection path and read-only mount setting reach the Deployment
+  template. Retain unit coverage in `serviceaccount_tokens_test.go` and
+  `proxy_hot_reload_test.go`, and envtest coverage in
+  `proxy_serviceaccounts_test.go` and `proxy_policy_tokens_test.go`.
+- [x] Verify inline and Policy aliases resolve to paths matching generated
+  mounts, using the published native and Policy ConfigMaps. Retain the existing
+  unit/envtest alias coverage, including cross-namespace Policy handling, plus
+  a small kind scenario checking controller-owned workload specifications and
+  both published ConfigMaps. Do not read container files to make this assertion.
+- [x] Preserve ownership-chain assertions and cleanup of test resources. Remove
+  the superseded receiver infrastructure, exec/output-capture helpers, token
+  reads, TokenReview clients and filesystem write probes. Do not add test-only
+  RBAC or inspect token bytes.
 
-- [ ] Implement a minimal HTTPS receiver binary and container build for a test
-  Pod behind a Service. Validate tokens through TokenReview and return a NeMo
-  response verified against runtime source. Never log incoming token bytes.
-  Provide test-only observations of the presented token's in-memory SHA-256
-  digest and TokenReview identity/audience result, correlated to the request,
-  without exposing token bytes or changing the required NeMo response format.
-- [ ] Add the new Make target `e2e-token-receiver-image` to build/load this
-  local fixture using the repository's existing container engine/kind tooling.
-  Invoke it as the final `kind-up` recipe step, after `hack/setup-kind.sh`
-  succeeds, so the image is built and loaded into `KIND_CLUSTER_NAME` after
-  cluster creation and before `test-e2e` runs. Use a recipe step, not a
-  prerequisite that could run before cluster creation. This target is new work,
-  not an existing command. Test malformed requests,
-  TokenReview failures, audience mismatch and safe diagnostic output.
+**Dependencies:** checkpoint C. **Scope:** small.
+**Files:** `test/e2e/proxy_serviceaccounts_test.go`; most resource, alias and
+status cases already exist in unit/envtest suites. Keep production APIs,
+controllers, dependencies, default runtime image and unrelated tests unchanged.
+**Verify:** `make test-unit`, `make test-integration`, `make lint`, `make build`
+and the focused kind scenario after checking the intended local context.
+Full-suite E2E remains appropriate for rollout/lifecycle work in 2D-3; it is
+not required again solely to remove the independent credential probes.
+**Boundary:** these assertions establish controller output, not issued-token
+identity/validity, projected file contents, filesystem enforcement, Guardrails
+requests or runtime credential consumption. No rotation proof or runtime
+reread documentation is required.
 
-**Authenticated request through the Proxy:**
+**Earlier verification (2026-12-17):** The broader version passed unit tests,
+225 integration specs plus standalone envtest tests, build/lint and a full
+IPv4 E2E run (16 passed; one IPv6-only spec skipped). That version included
+credential and filesystem probes subsequently removed at the user's request.
+Its TokenReview, token-content and filesystem results are not acceptance
+criteria or claims made by the current test. Historical logs remain under
+`/tmp/gateway-2d1-projection/`.
 
-- [ ] Run `make kind-up`, including its final `e2e-token-receiver-image` step
-  after `hack/setup-kind.sh`. Verify the receiver image is loaded into
-  the created kind cluster before running `make test-e2e`.
-- [ ] Verify the selected runtime image supports `ai_guardrails` NeMo token-file
-  consumption and reload. Deploy the receiver fixture above in a test Pod
-  behind a Service (do not assume Pods can reach a host test listener). Supply
-  its CA through the existing ConfigMap file mechanism. Verify request/response
-  formats against runtime source first.
-- [ ] Demonstrate that a real request through the Proxy reaches this receiver
-  as `system:serviceaccount:<namespace>:<selected-name>`, with the configured
-  audience. Test fixture RBAC is confined to its namespace where possible;
-  any TokenReview cluster permission is test-only and cleaned up.
+**Current verification (2026-12-17):** `make test-unit
+GO_TEST_FLAGS=-count=1`, `make test-integration
+GINKGO=/tmp/gateway-checkpoint-c-ginkgo` (225 specs plus standalone envtest
+tests), `make build`, `make lint` (zero issues), gopls diagnostics and the
+focused kind scenario all pass. The focused race-enabled scenario
+`Proxy service account token configuration` passes in about two seconds on
+`kind-gateway-controller-dev`. It inspects resource specifications and both
+published ConfigMaps without waiting for runtime readiness or reading tokens.
+Logs are under `/tmp/gateway-2d1-config/`. Completion refers only to the
+controller resource/configuration scope. No production code, dependencies,
+RBAC or unrelated test helpers changed; no git commands or public updates
+were performed.
 
-**Dependencies:** checkpoint C. **Scope:** medium.
-**Files:** `test/e2e/testdata/tokenreceiver/main.go`, `main_test.go`, `Dockerfile`
-(new), `Makefile`, `test/e2e/proxy_serviceaccounts_test.go` (new),
-`test/e2e/serviceaccount_receiver_test.go` (new), existing e2e helper/suite files
-only where required. Verify base image and container build/load commands against
-official sources before pinning them; no guessed image tags or flags.
-**Verify:** `go test ./test/e2e/testdata/tokenreceiver/...`; `make kind-up`
-(cluster setup, then successful build/load through `e2e-token-receiver-image`);
-`make test-e2e` only after image loading succeeds, plus common handoff checks.
-**Do not substitute:** returning a rewritten path from static_response proves
-rendering, not token consumption. If the pinned image lacks the consumer, use
-the existing verified image override and record the exact tested image.
+#### Task 2D-2 — Retired: runtime rotation proof
 
-#### Task 2D-2 — Prove Kubernetes rotation reaches the consumer
-
-- [ ] Use minimum supported requested lifetime, wait for an actual token change
-  in the same Pod UID, and pin the tested requests to that Pod. Record the old
-  and rotated file's in-memory SHA-256 digests and require them to differ.
-  For a request accepted by the receiver, require the presented token's digest
-  from 2D-1 to match the rotated file's digest, not the old digest, alongside a
-  successful TokenReview for the selected identity/audience. Retry observations
-  if another rotation races the comparison. Authentication after a file change
-  or issued-at metadata alone is insufficient: the old token may still be valid.
-  Never log or echo token bytes, including in assertion failures.
-- [ ] Verify the evidence would reject a consumer that keeps sending the old,
-  still-valid token after file rotation. A test-only filter compiled into the
-  test Praxis image may help read the projected file and echo only its digest;
-  verify runtime extension/build support before choosing that fixture and scope
-  any additional fixture work separately. Such a probe supplements the real
-  consumer/receiver comparison; it cannot by itself prove which token the
-  consumer sent. Record the exact test image and preserve the same-Pod-UID
-  requirement without restarting the Pod or consumer to force a reread.
-- [ ] Set a runtime test budget from the issued lifetime and observed kubelet
-  behaviour, within or explicitly extending the existing 30-minute e2e suite
-  limit. Record issued expiration; cluster extension may make a default-audience
-  test unsuitable, so use a custom accepted test audience for rotation. Do not
-  replace rotation with a Secret edit or infer it from configuration alone.
-
-**Dependencies:** 2D-1. **Scope:** small.
-**Files:** `test/e2e/proxy_serviceaccounts_test.go`,
-`test/e2e/serviceaccount_receiver_test.go`.
-**Verify:** `make test-e2e`; record runtime image and issued lifetime evidence.
+Removed from controller acceptance by the 2026-12-17 scope decision. No
+implementation or completion claim is required. Kubernetes rotation and the
+runtime's use of changed credentials are outside this plan's test boundary.
 
 #### Task 2D-3 — Prove withdrawal and failure reporting on a real cluster
 
-- [ ] Remove a declaration while leaving a consumer. Observe updated Deployment
-  template and replacement Pod(s) without that mount; verify failures and
-  affected-entry diagnostics. Cover a replacement that cannot become ready and
-  the controller reporting the stall without deleting old Pods.
-- [ ] Restore the declaration or remove the consumer and verify recovery.
-  Assert no token bytes in diagnostics/configuration. Exercise default audience
-  omission separately from custom audience. Verify Kubernetes' default mount
-  remains available with explicit identity and an empty inventory; also verify
-  a ServiceAccount that disables automount is respected, while declared explicit
-  projections still work. Removing the last named declaration must not remove
-  an independently supplied Kubernetes default token mount.
+- [x] Remove a declaration while leaving a consumer. Observe updated Deployment
+  template and replacement Pod specifications without that mount; verify
+  projection/rollout conditions and affected-entry diagnostics. Cover a
+  replacement that cannot become ready and the controller reporting the stall
+  without deleting old Pods.
+- [x] Restore the declaration or remove the consumer and verify recovery.
+  Assert no token contents are placed in generated configuration. Exercise
+  default audience omission separately from custom audience. Verify the default
+  mount remains in Pod specifications with explicit identity and an empty
+  inventory; also verify a ServiceAccount that disables automount is respected,
+  while declared explicit projections remain configured. Removing the last named
+  declaration must not remove an independently supplied default mount. Inspect
+  resource specifications, rollout observations and controller status; do not
+  add container exec or token-validity checks.
 
 **Dependencies:** 2D-1, 2C-2. **Scope:** small.
 **Files:** `test/e2e/proxy_serviceaccounts_test.go`,
-`test/e2e/serviceaccount_receiver_test.go`.
+`pkg/controller/praxis/proxy_controller.go`,
+`pkg/controller/praxis/proxy_ready_test.go`, `docs/status-reference.md`.
 **Verify:** `make test-e2e`. Admin Pod deletion, if needed for fixture cleanup,
 is explicitly a test action and must not be attributed to the controller.
+
+**Verification and parent review (2026-12-17):** The new lifecycle scenario
+leaves inline/Policy consumers in place while removing their declaration,
+checks generated ConfigMaps and affected-alias diagnostics, and observes a
+replacement Pod without the named projection. It restores the declaration
+with an omitted audience and separately checks automatic-mount compatibility,
+including a ServiceAccount that disables automount. No credential contents,
+container filesystem probes or token-validation APIs are used.
+
+The stall fixture patches only the test Deployment's progress deadline to
+15 seconds and requests an intentionally unavailable image through Proxy.
+The real Deployment reports `Progressing=False/ProgressDeadlineExceeded`.
+The old ready Pod remains throughout a ten-second observation while the new
+Pod lacks the withdrawn projection; `servingReplicas=1`,
+`TokenProjectionsApplied=True/Applied` and `Ready=False/RollingOut` describe
+different facts at the current Proxy generation. Restoring the declaration
+and pinned image recovers readiness without manually deleting Pods.
+This is bounded workload evidence, not a credential-revocation claim.
+
+The first runs exposed a controller gap: Ready did not mention an observed
+Deployment deadline failure. The fix adds a fixed diagnostic to incomplete
+rollouts only after the Deployment has observed its current generation,
+preserving existing reasons and replica counts. Unit regressions failed on
+both serving and zero-ready stalls before the fix, then passed with stale
+status, ordinary progression, unrelated failure and completed-rollout cases.
+Arbitrary upstream condition messages are not copied. The E2E waits for the
+Deployment watch to propagate the updated Proxy diagnostic.
+
+Final checks all pass: `make test-unit` (race enabled),
+`make test-integration GINKGO=/tmp/gateway-checkpoint-c-ginkgo` (225 specs
+plus standalone manager tests), `make build`, `make lint` (zero issues),
+gopls checks, `make tidy` and `go mod tidy -diff` in both modules. Root and
+consumer module files and controller manifests/RBAC match the pre-task
+snapshots. The focused kind
+run passed all three selected specs; the full command
+`KUBECONFIG=/tmp/gateway-2d3/kubeconfig make test-e2e
+GINKGO=/tmp/gateway-checkpoint-c-ginkgo` passed 18 specs with one existing
+IPv6-only skip on `kind-gateway-controller-dev`. The existing cluster was
+reused and the rebuilt manager image loaded and rolled out before these runs.
+
+Logs are under `/tmp/gateway-2d3/`: `deadline-unit-red.log`,
+`deadline-unit-green.log`, `focused-parent-final.log`, `e2e-parent-final.log`
+and the `*-parent-final.log` unit/integration/build/lint/diagnostic/tidy logs.
+The full run observed baseline Pod `3b9573b2-47ed-4392-a9be-15f875cca068`,
+withdrawn replacement `a88f38af-a511-4b0e-8cc3-6e1e289f8895`, retained/recovered
+Pod `85d771f9-6340-4cab-9755-04fc9d64916c` and stalled replacement
+`dbdd80c2-8b78-4394-9aa4-178a98625526`. The stalled Deployment was generation
+7; Proxy conditions observed generation 4. No token-fixture namespaces remain
+after cleanup (`cleanup-parent-final.log`). Parent review found no remaining
+2D-3 acceptance gaps. Task 2D-4 and checkpoint D remain open.
 
 #### Task 2D-4 — Operator examples and credential-revocation runbook
 
@@ -898,15 +947,15 @@ verified operator runbook remain mandatory acceptance criteria.
 [file dependencies guide](../guides/file-dependencies.md#serviceaccount-tokens)
 now covers declaration and alias syntax, namespace rules, defaults, status and
 current withdrawal limits. Native consumer settings remain explicit placeholders.
-This early guide update does not complete the runtime-verified examples or
+This early guide update does not complete the projection-verified examples or
 operator runbook below.
 
 **Examples and handoff guidance:**
 
-- [ ] Add a complete verified inline example with SA, Proxy, projection, CA and
-  receiver prerequisites. Show Policy reference syntax separately, with an
-  explicit placeholder unless a real token-consuming PPE component is verified.
-  Never imply Policy wraps arbitrary ai_guardrails configuration.
+- [ ] Add a complete verified example with SA, Proxy, projection and inline/Policy
+  file aliases, plus the commands used to inspect the generated workload and
+  status. Keep application-specific authentication settings outside the example.
+  Do not add runtime reread documentation or require a Guardrails receiver.
 - [ ] Document namespace resolution, unused declarations, defaulting, automatic
   mounting compatibility, status and normal rolling withdrawal. Link the
   withdrawal section to the operator runbook below.
@@ -929,10 +978,10 @@ operator runbook below.
   without reading implementation tasks. Do not add forced termination or other
   controller behaviour as part of this documentation task.
 
-**Dependencies:** 2D-2, 2D-3. **Scope:** medium.
+**Dependencies:** 2D-1, 2D-3. **Scope:** medium.
 **Files:** `docs/guides/file-dependencies.md`, `docs/design/example-mappings.md`,
 `docs/design/core-file-dependencies.md`, this plan and milestone overview.
-**Verify:** compare examples to generated schemas and runtime fixtures; check
+**Verify:** compare examples to generated schemas and real-Pod fixtures; check
 relative links and distinguish implemented behaviour from remaining limitations.
 Walk through the runbook against the 2D-3 fixture, verify documented commands
 and observed outcomes, and review that both withdrawal sections begin with the
@@ -940,9 +989,10 @@ warning and make the operator's responsibility explicit.
 
 ### Checkpoint D — M2 complete
 
-- [ ] All 13 consolidated tasks have recorded verification evidence, covering
-  every original acceptance check; unit/integration/runtime
-  checks pass. Build/lint pass; generated output accompanies source changes.
+- [ ] All 12 active tasks have recorded verification evidence for the revised
+  controller boundary; unit/integration and real-Pod projection/lifecycle
+  checks pass. Retired 2D-2 is excluded and is not counted as completed.
+  Build/lint pass; generated output accompanies source changes.
 - [ ] The prominent warning and operator runbook from 2D-4 are present and
   verified against stalled-rollout evidence; a general lifecycle caveat is
   insufficient to satisfy this documentation requirement.
@@ -953,10 +1003,9 @@ warning and make the operator's responsibility explicit.
 
 ## Scheduling and model handoff
 
-Tasks are deliberately ordered for serial implementation. After 2D-1, rotation
-and withdrawal runtime work may run independently if their shared fixture is
-kept stable, but use separate files or coordinate edits. No parallel agent work
-is needed to execute this plan. The highest-risk decisions are the withdrawal
+Tasks are deliberately ordered for serial implementation: revised 2D-1, then
+2D-3, then 2D-4. No parallel agent work is needed to execute this plan. The
+highest-risk decisions are the withdrawal
 fallback, revision compatibility and truthful condition semantics; review those
 at checkpoint C before handing the runtime slices to a simpler model.
 
@@ -982,5 +1031,6 @@ automatic mounting unset so Kubernetes respects the selected ServiceAccount's
 setting. Explicit projections are independent of automatic mounting; see the official
 [ServiceAccount configuration](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/)
 and [projection documentation](https://kubernetes.io/docs/concepts/storage/projected-volumes/#serviceaccounttoken-projected-volumes).
-These sources do not establish that the pinned Praxis image includes the NeMo
-consumer; Task 2D-1 must verify that independently.
+Task 2D-1 validates generated workload specifications and published paths;
+support for a particular credential-consuming filter is not an acceptance
+requirement.

@@ -30,7 +30,7 @@ The manager serves Prometheus metrics on plain HTTP, port 8080, controlled by
 `--metrics-bind-address` (default `0`, disabled; the shipped Deployment passes
 `:8080` and exposes it as the named `metrics` container port). The endpoint is
 served by the manager process itself, so it needs no RBAC, and it carries
-aggregate counters only — no object names, namespaces, or spec content appear
+aggregate counters and gauges — no object names, namespaces, or spec content appear
 in any label, so the number of series is fixed. HTTP on a cluster-local port
 is a deliberate choice: the metrics carry no secrets, and self-signed TLS
 would force scrapers to disable certificate verification, which protects
@@ -44,17 +44,19 @@ Custom metrics, registered alongside controller-runtime's built-ins:
 |---|---|---|
 | `gateway_controller_reconcile_outcomes_total` | `controller` (`proxy`, `policy`), `outcome` | Reconciles by outcome. Unlike the built-in reconcile counter, this counts terminal-in-status failures that return no error — `validation_error`, `render_error`, `service_family_conflict`, `unresolved_refs`, `invalid_document` — which the built-in records as success. `succeeded`, `error`, and `not_found` (the no-op reconcile of a deleted object) complete the vocabulary. |
 | `gateway_controller_unresolved_reference_proxies` | — | Proxies whose references are unresolved, each requeued to poll every 30s: the apiserver load that poll represents. Process state, so it reads empty until the first reconcile after a restart repopulates it. |
-| `gateway_controller_publication_failures_total` | `stage` (`configmap`, `deployment`, `service`) | Failed child-resource publications by stage; the reconcile returns an error and the workqueue retries. |
+| `gateway_controller_publication_failures_total` | `stage` (`configmap`, `policydocuments`, `deployment`, `service`) | Failed child-resource publications by stage; the reconcile returns an error and the workqueue retries. |
+| `gateway_controller_publication_failed_proxies` | — | Number of Proxies whose last observed publication attempt failed. Repeated failures count once per Proxy. A successful publication or deletion removes the Proxy from the gauge. |
 | `gateway_controller_policy_status_conflicts_total` | `writer` (`policy`, `proxy`) | Optimistic-lock conflicts while patching policy status — the two-writer contention on shared policies that is otherwise silent; the workqueue retries from a fresh read. |
 
 A labelled series appears once its first event occurs, per Prometheus
 semantics: `gateway_controller_policy_status_conflicts_total` exists only
 after the first conflict, for example.
 
-The gauge is process state, so during a rollout — while old and new manager
-pods both exist — scrapes of different pods can transiently disagree; the
-shipped Deployment runs one replica, which bounds the effect to the rollout
-window.
+Both gauges start at zero and rebuild as the manager reconciles Proxies.
+During a manager rollout, individual pods can temporarily report different
+values. A failure and recovery between scrapes can leave the gauge unchanged.
+The failure counter still records each failed attempt. For a specific Proxy,
+check [the Programmed condition and revisions](docs/status-reference.md#status-fields).
 
 Operators also get controller-runtime's built-ins on the same endpoint:
 `controller_runtime_reconcile_total` (per controller and result),
@@ -84,6 +86,7 @@ curl -s http://127.0.0.1:18080/metrics | grep '^gateway_controller'
 gateway_controller_reconcile_outcomes_total{controller="proxy",outcome="succeeded"} 80
 gateway_controller_reconcile_outcomes_total{controller="proxy",outcome="unresolved_refs"} 12
 gateway_controller_unresolved_reference_proxies 0
+gateway_controller_publication_failed_proxies 0
 ```
 
 Values depend on cluster activity; the series names and label sets are the

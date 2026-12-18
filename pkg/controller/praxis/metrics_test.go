@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -141,6 +142,40 @@ func TestMetricsRecorderUnresolvedGaugeTracksPollingProxies(t *testing.T) {
 	if got := metricsUnresolvedGauge(t, rec); got != 0 {
 		t.Fatalf("gauge = %v, want 0: an errored reconcile is not in the requeue poll", got)
 	}
+}
+
+func TestMetricsRecorderFailedPublicationGauge(t *testing.T) {
+	t.Parallel()
+	rec := newTestMetrics()
+	first := types.NamespacedName{Namespace: "first", Name: "gw"}
+	second := types.NamespacedName{Namespace: "second", Name: "gw"}
+	check := func(want float64) {
+		t.Helper()
+		if got := testutil.ToFloat64(rec.publicationFailedProxies); got != want {
+			t.Fatalf("proxies with failed publications = %v, want %v", got, want)
+		}
+	}
+	check(0)
+	rec.observePublication(first, "a", publicationWriteFailed)
+	rec.observePublication(first, "a", publicationWriteFailed)
+	check(1)
+	rec.observePublication(second, "b", publicationWriteFailed)
+	check(2)
+	// A reconcile that stopped before publication cannot establish recovery.
+	rec.recordProxyReconcile(first, outcomeUnresolvedRefs, nil)
+	rec.observePublication(first, "a", publicationNotAttempted)
+	check(2)
+	rec.observePublication(first, "a", publicationSucceeded)
+	rec.observePublication(first, "a", publicationSucceeded)
+	rec.observePublication(first, "a", publicationStoredFailure)
+	check(1)
+	rec.recordProxyReconcile(second, outcomeNotFound, nil)
+	check(0)
+
+	// Deletion and recreation can be observed as a single queue entry.
+	rec.observePublication(first, "a", publicationWriteFailed)
+	rec.observePublication(first, "replacement", publicationNotAttempted)
+	check(0)
 }
 
 // TestMetricsRecorderCountsPublicationFailuresByStage pins the stage
@@ -295,6 +330,20 @@ func TestReconcileProxyRecordsOutcomeMetrics(t *testing.T) {
 	}
 }
 
+func blockPublicationWithMissingTLSSecret(t *testing.T, cl client.Client, proxy *praxisv1alpha1.Proxy) {
+	t.Helper()
+	ctx := t.Context()
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), proxy); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{
+		CertificateRef: praxisv1alpha1.LocalReference{Name: "missing"},
+	}
+	if err := cl.Update(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestReconcileProxyRecordsPublicationFailures proves a refused
 // publication — here a foreign object occupying the ConfigMap name —
 // counts the stage it failed on and classifies the reconcile as an
@@ -334,6 +383,30 @@ func TestReconcileProxyRecordsPublicationFailures(t *testing.T) {
 	}
 	if got := metricsOutcomeCount(t, rec, controllerProxy, outcomeError); got != 1 {
 		t.Errorf("%s outcomes = %v, want 1", outcomeError, got)
+	}
+
+	// On startup a missing reference can prevent a fresh attempt. Rebuild
+	// the gauge from the stored failure without counting another write.
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(proxy)}
+	blockPublicationWithMissingTLSSecret(t, cl, proxy)
+	restarted := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: newTestMetrics()}
+	if result, err := restarted.Reconcile(ctx, req); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("expected unresolved reference poll, got %+v, %v", result, err)
+	}
+	if got := testutil.ToFloat64(restarted.metrics.publicationFailedProxies); got != 1 {
+		t.Errorf("failed proxies after restart = %v, want 1", got)
+	}
+	if got := metricsPublicationFailures(t, restarted.metrics, stageConfigMap); got != 0 {
+		t.Errorf("new failed attempts after restart = %v, want 0", got)
+	}
+	if err := cl.Delete(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(restarted.metrics.publicationFailedProxies); got != 0 {
+		t.Errorf("failed proxies after deletion = %v, want 0", got)
 	}
 }
 
@@ -532,16 +605,22 @@ func TestReconcileProxyRecordsServiceFamilyConflict(t *testing.T) {
 	}
 }
 
-// TestReconcileProxyRecordsPublicationFailureStages drives the
-// deployment and service publish failures — the configmap stage is
-// covered by the foreign-object test above — and asserts each counts
-// only its own stage.
+var errConfigMapCreate = errors.New("injected configmap write failure")
+
+func failConfigMapCreate(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok {
+		return errConfigMapCreate
+	}
+	return c.Create(ctx, obj, opts...)
+}
+
 func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name  string
-		stage publicationStage
+		name   string
+		stage  publicationStage
+		reason string
 		// objects seeds the fake client; nil defaults to a lone
 		// guardTestProxy with no policy references.
 		objects []client.Object
@@ -550,8 +629,15 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 		failing func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error
 	}{
 		{
+			name:    "configmap",
+			stage:   stageConfigMap,
+			reason:  "ConfigMapPublicationFailed",
+			failing: failConfigMapCreate,
+		},
+		{
 			name:    "policydocuments",
 			stage:   stagePolicyDocuments,
+			reason:  "PolicyDocumentsPublicationFailed",
 			objects: []client.Object{policyRefProxy(), guardPolicy("kind: guard")},
 			failing: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				// The config ConfigMap is written first and must succeed;
@@ -563,8 +649,9 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 			},
 		},
 		{
-			name:  "deployment",
-			stage: stageDeployment,
+			name:   "deployment",
+			stage:  stageDeployment,
+			reason: "DeploymentPublicationFailed",
 			failing: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if _, ok := obj.(*appsv1.Deployment); ok {
 					return errors.New("injected deployment write failure")
@@ -573,8 +660,9 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 			},
 		},
 		{
-			name:  "service",
-			stage: stageService,
+			name:   "service",
+			stage:  stageService,
+			reason: "ServicePublicationFailed",
 			failing: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if _, ok := obj.(*corev1.Service); ok {
 					return errors.New("injected service write failure")
@@ -605,6 +693,19 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 			}); err == nil {
 				t.Fatal("reconcile with an injected publish failure must fail")
 			}
+			var got praxisv1alpha1.Proxy
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(objects[0]), &got); err != nil {
+				t.Fatal(err)
+			}
+			programmed := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			if programmed == nil || programmed.Status != metav1.ConditionFalse || programmed.Reason != tc.reason ||
+				programmed.ObservedGeneration != got.Generation || !strings.Contains(programmed.Message, string(tc.stage)) ||
+				strings.Contains(programmed.Message, "injected") {
+				t.Errorf("expected current failure naming only the failed stage, got %+v", programmed)
+			}
+			if got.Status.DesiredRevision == "" || got.Status.PublishedRevision != "" {
+				t.Errorf("first failed attempt should record only the desired revision, got %+v", got.Status)
+			}
 			if got := metricsPublicationFailures(t, rec, tc.stage); got != 1 {
 				t.Errorf("%s publication failures = %v, want 1", tc.stage, got)
 			}
@@ -620,5 +721,201 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 				t.Errorf("%s outcomes = %v, want 1", outcomeError, got)
 			}
 		})
+	}
+}
+
+func TestReconcileProxyPublicationRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	proxy.Generation = 1
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(proxy)}
+	rec := newTestMetrics()
+	writeErr := errors.New("configmap update failed")
+	fail := true
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(proxy).WithObjects(proxy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok && fail {
+					return writeErr
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: rec}
+	readProxy := func() *praxisv1alpha1.Proxy {
+		t.Helper()
+		var got praxisv1alpha1.Proxy
+		if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		return &got
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	first := readProxy()
+	published := first.Status.PublishedRevision
+	if published == "" || published != first.Status.DesiredRevision {
+		t.Fatalf("initial publication: %+v", first.Status)
+	}
+	first.Generation++
+	first.Spec.FilterChains[0].Filters[0].InlineFilter.Type = "access_log"
+	if err := cl.Update(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := r.Reconcile(ctx, req); !errors.Is(err, writeErr) {
+			t.Fatalf("expected configmap update failure, got %v", err)
+		}
+	}
+	failed := readProxy()
+	desired := failed.Status.DesiredRevision
+	if desired == "" || desired == published || failed.Status.PublishedRevision != published {
+		t.Fatalf("failed update should keep the last published revision: %+v", failed.Status)
+	}
+	if got := testutil.ToFloat64(rec.publicationFailedProxies); got != 1 {
+		t.Fatalf("failed proxies before retry = %v, want 1", got)
+	}
+
+	fail = false
+	for range 2 {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readProxy().Status.PublishedRevision; got != desired {
+		t.Errorf("retried publication = %q, want %q", got, desired)
+	}
+	if got := metricsPublicationFailures(t, rec, stageConfigMap); got != 2 {
+		t.Errorf("failed attempts = %v, want 2", got)
+	}
+
+	// Replay a stale cache read after the recovery patch succeeded.
+	r.Client = cachedProxyClient(cl, failed)
+	if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
+		t.Fatalf("stale recovery error = %v, want conflict", err)
+	}
+	if got := testutil.ToFloat64(rec.publicationFailedProxies); got != 0 {
+		t.Errorf("failed proxies after recovery = %v, want 0", got)
+	}
+}
+
+func TestPublicationRetryWithCachedSuccess(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	proxy.Generation = 1
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(proxy)}
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(proxy).WithObjects(proxy).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: newTestMetrics()}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, proxy); err != nil {
+		t.Fatal(err)
+	}
+
+	// A resync can fail without a spec or workload change.
+	readErr := errors.New("configmap unavailable")
+	r.APIReader = interceptor.NewClient(cl, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return readErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	if _, err := r.Reconcile(ctx, req); !errors.Is(err, readErr) {
+		t.Fatalf("expected configmap failure, got %v", err)
+	}
+	r.APIReader = cl
+	r.Client = cachedProxyClient(cl, proxy)
+	if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
+		t.Fatalf("retry with stale success must conflict, got %v", err)
+	}
+	r.Client = cl
+	if got := testutil.ToFloat64(r.metrics.publicationFailedProxies); got != 0 {
+		t.Fatalf("successful child writes should clear the gauge, got %v", got)
+	}
+
+	// The status conflict left the previous failure in storage. A missing
+	// reference can now delay the next publication without failing a write.
+	blockPublicationWithMissingTLSSecret(t, cl, proxy)
+	if result, err := r.Reconcile(ctx, req); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("expected unresolved reference poll, got %+v, %v", result, err)
+	}
+	if got := testutil.ToFloat64(r.metrics.publicationFailedProxies); got != 0 {
+		t.Errorf("a blocked reconcile revived a recovered failure, got %v", got)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, proxy); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Spec.Listeners[0].TLS = nil
+	if err := cl.Update(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, proxy); err != nil {
+		t.Fatal(err)
+	}
+	got := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+	if got == nil || got.Status != metav1.ConditionTrue || got.Reason != "ConfigPublished" {
+		t.Fatalf("expected recovery, got %+v", got)
+	}
+}
+
+func cachedProxyClient(cl client.WithWatch, snapshot *praxisv1alpha1.Proxy) client.WithWatch {
+	return interceptor.NewClient(cl, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached, ok := obj.(*praxisv1alpha1.Proxy); ok {
+				snapshot.DeepCopyInto(cached)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+func TestReconcileProxyFailedStatusPatchDoesNotHidePublicationFailure(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	proxy.Generation = 2
+	proxy.Status.Conditions = []metav1.Condition{{
+		Type: praxisv1alpha1.ConditionTypeProgrammed, Status: metav1.ConditionTrue,
+		Reason: "ConfigPublished", ObservedGeneration: 1,
+	}}
+	patchErr := errors.New("status patch failed")
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(proxy).WithObjects(proxy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: failConfigMapCreate,
+			SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				return patchErr
+			},
+		}).Build()
+	rec := newTestMetrics()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: rec}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(proxy)}
+	if _, err := r.Reconcile(ctx, req); !errors.Is(err, errConfigMapCreate) || !errors.Is(err, patchErr) {
+		t.Fatalf("expected both publication and status errors, got %v", err)
+	}
+	if got := testutil.ToFloat64(rec.publicationFailedProxies); got != 1 {
+		t.Fatalf("failed proxies after status error = %v, want 1", got)
+	}
+
+	// With the previous success still in storage, the next reconcile
+	// stops at a missing reference before it can retry the publication.
+	blockPublicationWithMissingTLSSecret(t, cl, proxy)
+	if _, err := r.Reconcile(ctx, req); !errors.Is(err, patchErr) {
+		t.Fatalf("expected status error, got %v", err)
+	}
+	if got := testutil.ToFloat64(rec.publicationFailedProxies); got != 1 {
+		t.Errorf("retained success cleared the failure gauge, got %v", got)
 	}
 }

@@ -891,6 +891,71 @@ var _ = Describe("Proxy Controller", func() {
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
 
+	It("reports a failed Proxy publication and recovers on retry", func(ctx context.Context) {
+		proxy := validProxy("publication-retry")
+		createProxy(ctx, proxy)
+		key := client.ObjectKeyFromObject(proxy)
+		checkPublication := func(status metav1.ConditionStatus, reason string) *praxisv1alpha1.Proxy {
+			GinkgoHelper()
+			got := &praxisv1alpha1.Proxy{}
+			Eventually(func(gom Gomega, ctx context.Context) {
+				gom.Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+				programmed := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+				gom.Expect(programmed).NotTo(BeNil())
+				gom.Expect(programmed.ObservedGeneration).To(Equal(got.Generation))
+				gom.Expect(programmed.Status).To(Equal(status))
+				gom.Expect(programmed.Reason).To(Equal(reason))
+
+				// Envtest has no Deployment controller. The workload stays
+				// unready while the publication blocker appears and clears.
+				ready := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+				gom.Expect(ready).NotTo(BeNil())
+				gom.Expect(ready.ObservedGeneration).To(Equal(got.Generation))
+				gom.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+				gom.Expect(ready.Reason).To(Equal("NoReadyReplicas"))
+				if status == metav1.ConditionFalse {
+					gom.Expect(ready.Message).To(ContainSubstring("Programmed=False (ConfigMapPublicationFailed)"))
+				} else {
+					gom.Expect(ready.Message).NotTo(ContainSubstring("ConfigMapPublicationFailed"))
+				}
+			}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+			return got
+		}
+
+		first := checkPublication(metav1.ConditionTrue, "ConfigPublished")
+		Expect(first.Status.PublishedRevision).NotTo(BeEmpty())
+		Expect(first.Status.PublishedRevision).To(Equal(first.Status.DesiredRevision))
+
+		failedProxies := func() float64 {
+			return gaugeValue(scrapeMetrics(), "gateway_controller_publication_failed_proxies")
+		}
+		before := failedProxies()
+
+		// The API server will reject an in-place change to this ConfigMap.
+		name, err := configCMName(ctx, first)
+		Expect(err).NotTo(HaveOccurred())
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: first.Namespace, Name: name}, cm)).To(Succeed())
+		cm.Immutable = new(true)
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		update := first.DeepCopy()
+		update.Spec.FilterChains[0].Filters[0].InlineFilter.Type = "access_log"
+		Expect(k8sClient.Patch(ctx, update, client.MergeFrom(first))).To(Succeed())
+
+		failed := checkPublication(metav1.ConditionFalse, "ConfigMapPublicationFailed")
+		Expect(failed.Status.PublishedRevision).To(Equal(first.Status.PublishedRevision))
+		Expect(failed.Status.DesiredRevision).NotTo(BeEmpty())
+		Expect(failed.Status.DesiredRevision).NotTo(Equal(first.Status.PublishedRevision))
+		Eventually(failedProxies, proxyReconcileTimeout).Should(Equal(before + 1))
+
+		// The controller can now recreate the ConfigMap without another spec edit.
+		Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+		recovered := checkPublication(metav1.ConditionTrue, "ConfigPublished")
+		Expect(recovered.Generation).To(Equal(failed.Generation))
+		Expect(recovered.Status.PublishedRevision).To(Equal(failed.Status.DesiredRevision))
+		Eventually(failedProxies, proxyReconcileTimeout).Should(Equal(before))
+	})
+
 	It("should publish filter changes without changing the pod template", func(ctx context.Context) {
 		proxy := validProxy("update-filter")
 		createProxy(ctx, proxy)

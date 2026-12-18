@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -85,6 +86,74 @@ func TestUpdateReadyStatus_StaleScale(t *testing.T) {
 	condition := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
 	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "RollingOut" {
 		t.Errorf("Ready = %+v, want False/RollingOut for desired scale", condition)
+	}
+}
+
+func TestSetDeploymentReadyStatus_ProgressDeadline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		stale        bool
+		ready        int32
+		updated      int32
+		progressing  corev1.ConditionStatus
+		reason       string
+		wantReason   string
+		wantDeadline bool
+	}{
+		{name: "stalled with old replica serving", ready: 1, progressing: corev1.ConditionFalse, reason: "ProgressDeadlineExceeded", wantReason: "RollingOut", wantDeadline: true},
+		{name: "stalled without serving replicas", progressing: corev1.ConditionFalse, reason: "ProgressDeadlineExceeded", wantReason: "NoReadyReplicas", wantDeadline: true},
+		{name: "previous generation failure", stale: true, ready: 1, progressing: corev1.ConditionFalse, reason: "ProgressDeadlineExceeded", wantReason: "RollingOut"},
+		{name: "progressing", ready: 1, progressing: corev1.ConditionTrue, reason: "ReplicaSetUpdated", wantReason: "RollingOut"},
+		{name: "different failure", ready: 1, progressing: corev1.ConditionFalse, reason: "ReplicaSetCreateError", wantReason: "RollingOut"},
+		{name: "recovered despite lingering failure condition", ready: 1, updated: 1, progressing: corev1.ConditionFalse, reason: "ProgressDeadlineExceeded", wantReason: "DeploymentReady"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			proxy := guardTestProxy()
+			proxy.Generation = 7
+			startupRevision, err := computeStartupRevision(&proxy.Spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deploy := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Generation: 3},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: new(int32(1)),
+					Template: buildPodTemplate(proxy, startupRevision, configMapName(proxy, "test"), nil, "", "", nil),
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 3, ReadyReplicas: tc.ready, UpdatedReplicas: tc.updated,
+					Conditions: []appsv1.DeploymentCondition{{
+						Type: appsv1.DeploymentProgressing, Status: tc.progressing, Reason: tc.reason,
+						Message: "upstream detail must not be copied into Proxy status",
+					}},
+				},
+			}
+			if tc.stale {
+				deploy.Status.ObservedGeneration--
+			}
+			if err := setDeploymentReadyStatus(proxy, deploy); err != nil {
+				t.Fatal(err)
+			}
+			ready := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+			wantStatus := metav1.ConditionFalse
+			if tc.wantReason == "DeploymentReady" {
+				wantStatus = metav1.ConditionTrue
+			}
+			if ready == nil || ready.Status != wantStatus || ready.Reason != tc.wantReason || ready.ObservedGeneration != proxy.Generation {
+				t.Fatalf("Ready = %+v, want %s/%s at generation %d", ready, wantStatus, tc.wantReason, proxy.Generation)
+			}
+			if got := strings.Contains(strings.ToLower(ready.Message), "progress deadline"); got != tc.wantDeadline {
+				t.Errorf("Ready message = %q, want progress deadline diagnostic: %t", ready.Message, tc.wantDeadline)
+			}
+			if strings.Contains(ready.Message, "upstream detail") {
+				t.Errorf("Ready message copied arbitrary Deployment diagnostic: %q", ready.Message)
+			}
+			if proxy.Status.ServingReplicas != tc.ready {
+				t.Errorf("servingReplicas = %d, want %d", proxy.Status.ServingReplicas, tc.ready)
+			}
+		})
 	}
 }
 

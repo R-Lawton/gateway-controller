@@ -156,13 +156,136 @@ apply the edited manifest. Use
 
 ## ServiceAccount tokens
 
-Choose a filter or Policy Engine component that supports reading a token from a
-file and rereading it after rotation. You will need its documented token-file
-setting and a receiver that accepts Kubernetes-issued ServiceAccount tokens.
+Choose a filter or Policy Engine component that supports a token file. You will
+need its documented token-file setting and a receiver that accepts
+Kubernetes-issued ServiceAccount tokens.
 These steps configure the mounted file and its references; supply the
-consumer's authentication settings from its own documentation. Verify
-authentication and use of rotated tokens with your runtime and receiver before
-relying on this configuration.
+consumer's authentication settings from its own documentation.
+
+### Complete controller example
+
+The following manifest is a complete controller example. It creates the
+namespace, selected ServiceAccount, token-only Policy and Proxy. The static
+response body contains the `praxis://files` URI only to exercise controller
+rewriting; it is not an authentication client. Inspect the Deployment,
+three read-only token mounts and rewritten ConfigMaps with the commands below.
+
+Save it as `file-dependencies-example.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: file-deps-example
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: runtime
+  namespace: file-deps-example
+---
+apiVersion: praxis.io/v1alpha1
+kind: Policy
+metadata:
+  name: token-policy
+  namespace: file-deps-example
+spec:
+  files:
+    - name: policy-token
+      serviceAccountTokenRef:
+        name: backend-auth
+  document: |
+    engine_settings:
+      dispatch: policy
+    routes:
+      - llm: praxis://files/policy-token
+        authorization:
+          pre_invocation:
+            - require(meta.method == 'GET')
+---
+apiVersion: praxis.io/v1alpha1
+kind: Proxy
+metadata:
+  name: token-example
+  namespace: file-deps-example
+spec:
+  image: ghcr.io/praxis-proxy/praxis@sha256:02a5e7f8b7999516e5311cb80deb40b43dd30ef98e0a1a8c92d6d6fdd15ace2b
+  serviceAccountName: runtime
+  serviceAccountTokens:
+    - name: backend-auth
+      audience: backend.example.com
+      expirationSeconds: 1800
+    - name: default-audience
+    - name: unused-auth
+      audience: unused.example.com
+  listeners:
+    - name: http
+      port: 8080
+      filterChains: [main]
+  filterChains:
+    - name: main
+      filters:
+        - name: token-policy
+          ref:
+            group: praxis.io
+            kind: Policy
+            name: token-policy
+        - name: inline-token
+          inlineFilter:
+            type: static_response
+            files:
+              - name: inline-token
+                serviceAccountTokenRef:
+                  name: backend-auth
+            config:
+              status: 200
+              body: "praxis://files/inline-token"
+```
+
+Apply and inspect it:
+
+```bash
+kubectl apply -f file-dependencies-example.yaml
+kubectl -n file-deps-example get proxy,policy,serviceaccount
+kubectl -n file-deps-example rollout status deployment/token-example --timeout=180s
+kubectl -n file-deps-example get proxy token-example -o yaml
+kubectl -n file-deps-example get deployment token-example -o yaml
+kubectl -n file-deps-example get configmaps -o yaml
+```
+
+The Proxy status should report `Accepted=True`, `ResolvedRefs=True`,
+`Programmed=True/ConfigPublished`, `Ready=True/DeploymentReady` and
+`TokenProjectionsApplied=True/Applied`. The Deployment should select
+`serviceAccountName: runtime` and contain read-only mounts beneath
+`/var/run/praxis/service-account-tokens/` for all three declarations. The
+`backend-auth` projection has audience `backend.example.com` and lifetime
+`1800`; `default-audience` omits `audience` and uses the API server's default;
+`unused-auth` is still mounted because declarations are an inventory, not a
+reference-driven list. The native and Policy ConfigMaps should contain the
+absolute `backend-auth` path and no `praxis://files/...` URI.
+
+A token-only Policy can be in another namespace. Set the Policy's namespace to
+`file-deps-policy`, keep its `serviceAccountTokenRef` unchanged, and set the
+Proxy filter reference's `namespace` to that Policy namespace. The token still
+resolves against the consuming Proxy's `file-deps-example` inventory. A Policy in
+another namespace cannot declare Secret or ConfigMap files for this Proxy.
+Create that namespace with `kubectl create namespace file-deps-policy` before
+applying the moved Policy, and apply the updated Proxy reference afterwards.
+
+The selected ServiceAccount is created and managed separately from the Proxy.
+Its RBAC bindings, receiver authentication settings and token validation are
+also separate. The controller creates neither accounts nor bindings. With an
+empty token inventory, `serviceAccountName` remains optional and Kubernetes'
+automatic mount follows the selected account. An account with
+`automountServiceAccountToken: false` suppresses that default mount while
+explicit named projections remain additional mounts.
+
+Remove the temporary example with:
+
+```bash
+kubectl delete namespace file-deps-example
+kubectl delete namespace file-deps-policy --ignore-not-found
+```
 
 ### Select the account and declare the token
 
@@ -226,8 +349,7 @@ projection declaration. Core rewrites the URI to:
 ```
 
 The same declaration provides the same path across filter chains. The token is
-mounted read-only. Kubernetes rotates the file; the consumer must reread it to
-send the updated token.
+mounted read-only.
 
 ### Reference it from a Policy
 
@@ -280,14 +402,23 @@ mounting setting.
 
 ### Withdrawal limits
 
-> **Removing a declaration does not revoke credentials.** Old Pods can retain
-> access while a rollout is in progress or stalled. Kubernetes' default token
-> mount and the ServiceAccount's permissions remain independent.
+> **Removing a declaration does not revoke credentials.** A stalled rollout can
+> leave old Pods using and renewing the projected token. The administrator must
+> terminate the affected old Pods and prevent their old ReplicaSet from
+> recreating them when access must stop. The controller does not force
+> termination. Kubernetes' default token mount and the ServiceAccount's
+> permissions remain independent.
+> Progress deadline failure does not impose a deadline for old Pod termination.
 
 Removing a declaration while leaving aliases is accepted and retains their
 expected paths. The controller removes the named projection from its owned
 Deployment template even when unrelated configuration errors block publication.
 Withdrawal read or patch failures are retried.
+
+When old Pods must stop retaining a withdrawn projection, follow the
+[stalled token withdrawal runbook](../runbooks/withdraw-service-account-token.md).
+It covers identifying the owned ReplicaSets and Pods, terminating the affected
+workload and recovering while keeping the projection withdrawn.
 
 ## Inline Secret example: upstream client certificates
 
@@ -406,8 +537,6 @@ Check that `spec.template.spec.serviceAccountName` is `praxis-caller`, that the
 projected token has the requested audience and lifetime, and that the container
 has a read-only mount at `/var/run/praxis/service-account-tokens/backend-auth`.
 Successful conditions and rollout confirm configuration and workload updates.
-Test authentication with your receiver separately, including use of the
-updated token after rotation.
 
 ## Reference rules
 

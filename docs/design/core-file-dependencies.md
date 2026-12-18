@@ -3,7 +3,7 @@
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | M1 | Same-namespace file references and Policy documents | Complete. Resolution, mounting, Policy publication, metadata cache/importer safety and source-event routing are verified. The pinned Policy attribute-file consumer and lifecycle checks pass under kind; reload behaviour remains consumer-specific. |
-| M2 | Proxy-owned service account token projections | Identity, mounts, account resolution, aliases, withdrawal and its controller failure matrix are implemented; checkpoints A and B passed. Five tasks remain, starting with status and envtest lifecycle checks. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
+| M2 | Proxy-owned service account token projections | Identity, mounts, account resolution, aliases, withdrawal and controller status are implemented; checkpoints A–C, 2D-1 and 2D-3 passed. Operator documentation is corrected; final 2D-4 live verification awaits a restored kind cluster. Checkpoint D remains open. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime credential consumption and rotation remain outside the boundary. |
 | M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
 The current implementation supports cross-namespace Policies without file
@@ -318,7 +318,11 @@ Filters share one process, so this is not filesystem isolation between filters.
 
 #### Example: declare a token and use it in an inline filter
 
-This example shows identity and token wiring; application routing is omitted.
+The [file-dependencies guide](../guides/file-dependencies.md#complete-controller-example)
+contains the complete Namespace, ServiceAccount, Policy and Proxy manifest and
+the commands used to inspect it. This abbreviated fragment shows only the
+controller fields. The static response body is an ordinary string used to
+exercise URI rewriting; it is not an authentication client.
 
 ```yaml
 apiVersion: v1
@@ -333,11 +337,11 @@ metadata:
   name: inference
   namespace: gateway-system
 spec:
-  image: "<Praxis runtime image supporting ai_guardrails>"
+  image: ghcr.io/praxis-proxy/praxis@sha256:02a5e7f8b7999516e5311cb80deb40b43dd30ef98e0a1a8c92d6d6fdd15ace2b
   serviceAccountName: praxis-caller
 
   serviceAccountTokens:
-    - name: guardrails-auth
+    - name: backend-auth
       expirationSeconds: 3600
       # audience omitted: use the API server's default audience.
 
@@ -349,33 +353,27 @@ spec:
   filterChains:
     - name: inference
       filters:
-        - name: nemo-guardrails
+        - name: inline-token
           inlineFilter:
-            type: ai_guardrails
+            type: static_response
             files:
-              - name: nemo-token
+              - name: token-file
                 serviceAccountTokenRef:
-                  name: guardrails-auth
+                  name: backend-auth
             config:
-              provider:
-                type: nemo
-                endpoint: https://nemo.example.com/v1/checks
-                token_file: "praxis://files/nemo-token"
-              phase:
-                request: true
-                response: false
+              status: 200
+              body: "praxis://files/token-file"
 ```
 
 | Name | Meaning |
 | --- | --- |
 | `praxis-caller` | Existing ServiceAccount used by the Proxy Pods. |
-| `guardrails-auth` | Token projection declared by the Proxy administrator. |
-| `nemo-token` | Local alias used by this filter to obtain its mounted token path. |
+| `backend-auth` | Token projection declared by the Proxy administrator. |
+| `token-file` | Local alias used by this filter to obtain its mounted token path. |
 
 Kubernetes issues and rotates the token. Core supplies a read-only file and
 replaces the URI with its path; it never copies token contents into generated
-configuration, status, events or logs. The consuming filter must reread the
-file when Kubernetes rotates it.
+configuration, status, events or logs.
 
 A custom server CA can use an ordinary ConfigMap file reference alongside the
 token. Core needs no NeMo-specific mounting logic. Existing tokens stored in
@@ -391,14 +389,14 @@ spec:
   files:
     - name: policy-token
       serviceAccountTokenRef:
-        name: guardrails-auth
+        name: backend-auth
 ```
 
 The Policy document uses `praxis://files/policy-token` in a supported file-valued
 setting. A Policy contains a Policy Engine document, not an arbitrary inline
 filter configuration.
 
-`guardrails-auth` is resolved against each consuming Proxy, including when the
+`backend-auth` is resolved against each consuming Proxy, including when the
 Policy is in another namespace. The Policy cannot select another ServiceAccount
 or override the audience or lifetime. One Proxy can provide the declaration
 while another reports it missing. This differs from Secret/ConfigMap references,
@@ -431,6 +429,11 @@ which resolve in the namespace of the resource declaring them.
 > must terminate them and ensure the old template does not recreate them. The
 > controller does not force termination. Kubernetes' default token mount and
 > the ServiceAccount's permissions are unaffected by removing a named projection.
+
+Follow the [operator runbook](../runbooks/withdraw-service-account-token.md)
+for ownership checks, pausing the affected Deployment, removing its old owned
+ReplicaSet, verifying that its Pods are not recreated and recovering from the
+intervention.
 
 Removing a declaration is an explicit action by the Proxy owner. The controller
 updates the Deployment and starts a normal rolling update even if filters still
@@ -466,7 +469,7 @@ one entry for every current declaration:
 ```yaml
 status:
   serviceAccountTokens:
-    - name: guardrails-auth
+    - name: backend-auth
       referenceStatus: Referenced
       referenceCount: 2
       observedGeneration: 7

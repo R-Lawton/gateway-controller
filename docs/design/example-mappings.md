@@ -2,10 +2,10 @@
 
 These examples map every filter listed in [issue #93](https://github.com/praxis-proxy/gateway-controller/issues/93)
 to the [Core API file model](core-file-dependencies.md). Same-namespace Secret
-and ConfigMap references are implemented. Projected service-account token
-consumption is in scope for M2 and remains in progress; cross-namespace source
-delivery is planned for M3. See the [milestone plans](../planning/core-file-references-plan.md)
-for implementation status.
+and ConfigMap references and Proxy-owned projected service-account tokens are
+implemented. Cross-namespace Secret/ConfigMap delivery is planned for M3. See
+the [milestone plans](../planning/core-file-references-plan.md) for
+implementation status.
 
 The YAML shows filter configuration fragments, not complete Proxy manifests.
 Surrounding routing, protocol filters, listeners and runtime feature selection
@@ -304,14 +304,16 @@ Native reference: [anthropic_web_search](https://github.com/praxis-proxy/ai/blob
 Supply a NeMo bearer token through a Secret and its server CA bundle through a
 ConfigMap. This example uses a token already supplied in a Secret.
 
-Projected service-account tokens are also in scope through the M2
+Projected service-account tokens are also available through the M2
 [Proxy-owned token extension](core-file-dependencies.md#proxy-owned-service-account-token-projections).
 Proxy identity selection, token declarations and workload mount publication
-are implemented. Account resolution, named token references for filters and
-Policies, withdrawal handling and runtime verification remain pending in the
-[M2 plan](../planning/core-file-references-m2-plan.md). The planned withdrawal
-behaviour uses normal rolling updates even when consumers still reference a
-removed declaration; removing a mount does not revoke credentials.
+are implemented, together with account resolution, inline/Policy token aliases,
+withdrawal handling and status. Real-Pod projection and lifecycle checks are
+verified in the [M2 plan](../planning/core-file-references-m2-plan.md).
+Withdrawal uses normal rolling updates even when consumers still reference a
+removed declaration; removing a mount does not revoke credentials. The
+operator procedure for a stalled withdrawal is in the
+[withdrawal runbook](../runbooks/withdraw-service-account-token.md).
 
 ```yaml
 inlineFilter:
@@ -463,7 +465,7 @@ Native reference: [endpoint_selector](https://github.com/praxis-proxy/praxis/blo
 ## Updates and status
 
 These mappings describe file placement, not a uniform reload guarantee. Apply
-the proposal's [update flows](core-file-dependencies.md#file-updates-and-removal)
+the proposal's [update flows](core-file-dependencies.md#how-updates-are-applied)
 and [status limits](core-file-dependencies.md#status-and-runtime-application).
 The proposal's acceptance scenarios verify consumption and updates using the
 e2e runtime image. These examples do not define a filter support list.
